@@ -52,7 +52,17 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -683,7 +693,8 @@ private fun ClipPlayer(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    var status by remember { mutableStateOf<String?>("Loading clip…") }
+    // What went wrong, or what it waits for; nothing while it starts (see ClipStarting)
+    var status by remember { mutableStateOf<String?>(null) }
     var ended by remember { mutableStateOf(false) }
     // Until the clip's first picture, black hides the last picture of the alert before
     var showingVideo by remember { mutableStateOf(false) }
@@ -723,7 +734,7 @@ private fun ClipPlayer(
         // The cameras stop for the clip, but on older TVs their decoders are only free once their
         // players have finished releasing, which can take longer than Media3 waits
         if (minimizeStreams) playerWatch.awaitOthersGone { status = "Waiting for other decoders to release…" }
-        status = "Loading clip…"
+        status = null
         val padding = if (alert.kind == FrigateKind.Export) FrigateCapture.None else LauncherPrefs(context).clipPadding
         player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, padding)))
         player.playWhenReady = true
@@ -871,6 +882,7 @@ private fun ClipPlayer(
                 Modifier.align(Alignment.TopStart).padding(EdgePadding),
             )
             status?.let { ClipLabel(it) }
+            if (status == null && !showingVideo) ClipStarting()
             if (status == null && showingVideo && !playing && !ended) {
                 MdiIcon("mdi:play", size = 72.dp, color = Color.White)
             }
@@ -889,6 +901,37 @@ private fun ClipPlayer(
                 }
             }
         }
+    }
+}
+
+/**
+ * While a clip starts: it streams, playing once its first segment has come, so a spinner with
+ * "Buffering…" shows only once that has taken 0.3 s, and no "Loading" that sounds like the whole clip
+ * comes first.
+ */
+@Composable
+private fun ClipStarting() {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(300)
+        shown = true
+    }
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(200), label = "clip starting")
+    val angle by rememberInfiniteTransition(label = "clip starting")
+        .animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "clip starting turn")
+    Column(
+        Modifier
+            .graphicsLayer { this.alpha = alpha }
+            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Canvas(Modifier.size(48.dp).graphicsLayer { rotationZ = angle }) {
+            drawArc(Color.White, startAngle = 0f, sweepAngle = 270f, useCenter = false,
+                style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round))
+        }
+        Text("Buffering…", style = MaterialTheme.typography.titleMedium, color = Color.White)
     }
 }
 
