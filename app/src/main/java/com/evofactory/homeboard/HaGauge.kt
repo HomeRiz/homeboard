@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -71,9 +72,9 @@ private val SeverityColors = mapOf(
 /** A gauge card's entity: its reading, as any sensor's, above a bar from min to max */
 @Composable
 fun GaugeReading(id: String, entity: HaEntity?, name: String?, gauge: HaGauge) {
-    // Closer to its own reading than to the next one
-    Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        SensorReading(id, entity, name)
+    // The bar in the room the row leaves under its text, then as much again under the bar
+    Column(Modifier.padding(bottom = CardBlockPad)) {
+        SensorReading(id, entity, name, modifier = Modifier.heightIn(min = CardRow))
         GaugeBar(gauge, entity?.state?.toDoubleOrNull())
     }
 }
@@ -120,6 +121,16 @@ private val BarHeight = 8.dp
  * "hsl(355 83% 60%)", a name like "orange", or a Home Assistant theme color like
  * "var(--red-color)". Null if it can't be read.
  */
+/**
+ * A card's `color` as Home Assistant's color pickers save it: a theme color's name ("red",
+ * "deep-orange", "primary"), or any CSS color. Null for none, "state" or "none", which leave the
+ * card's own color.
+ */
+fun haColor(text: String?): Color? {
+    val name = text?.trim()?.lowercase()?.takeUnless { it.isEmpty() || it == "state" || it == "none" } ?: return null
+    return ThemeColors[name] ?: cssColor(name)
+}
+
 fun cssColor(text: String?): Color? {
     val css = text?.trim()?.lowercase()?.ifEmpty { null } ?: return null
     return when {

@@ -75,6 +75,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.sp
+import androidx.tv.material3.Border
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.MaterialTheme
@@ -95,12 +99,26 @@ class SensorCard(
     val key: String,
     val title: String,
     val ids: List<String>,
-    val subtitles: Map<Int, String> = emptyMap(),
-    // A dashboard's entities shown as a gauge
-    val gauges: Map<String, HaGauge> = emptyMap(),
+    val subtitles: Map<Int, CardTitle> = emptyMap(),
+    // By place in [ids], as an entity can show in several places, each its own way: a dashboard's
+    // entities shown as a gauge, tiles with a trend graph, the presets a tile lists, and the names
+    // the dashboard gives them there
+    val gauges: Map<Int, HaGauge> = emptyMap(),
     // A dashboard's history graphs, by their key in [ids] (see isGraphKey)
     val graphs: Map<String, HaGraph> = emptyMap(),
+    // A dashboard heading card's icon, and its "subtitle" style
+    val titleIcon: String? = null,
+    val titleSmall: Boolean = false,
+    val trends: Map<Int, HaTrend> = emptyMap(),
+    val presets: Map<Int, List<String>> = emptyMap(),
+    val labels: Map<Int, String> = emptyMap(),
+    // Where a title in [brackets] starts a card of its own within this block, by place in [ids], with
+    // its title: drawn as separate cards, one under the other, in the block's column
+    val splits: Map<Int, CardTitle> = emptyMap(),
 ) {
+    /** The card's own title, if it has one: a dashboard's cards can have none */
+    val heading get() = if (title.isEmpty() && titleIcon == null) null else CardTitle(title, titleIcon, titleSmall)
+
     /** A weather alone: shown as a weather card, with its forecast */
     val isWeather get() = ids.size == 1 && isHaWeather(ids.first()) && subtitles.isEmpty()
 }
@@ -258,7 +276,7 @@ fun HaAssistantTab(
     val cardsUp = viewTabs.getOrNull(viewIndex)?.takeIf { views.size > 1 } ?: tabFocus
     // Roughly in rows of sensors: a weather takes about 5, with its next hours, and a heading 1
     val heights = cards.map { card ->
-        if (card.isWeather) 5 else card.ids.size + 1 + card.subtitles.size + card.gauges.size + 4 * card.ids.count(::isHaWeather) +
+        if (card.isWeather) 5 else card.ids.size + 1 + card.subtitles.size + 2 * card.splits.size + card.gauges.size + card.trends.size + 4 * card.ids.count(::isHaWeather) +
             card.graphs.values.sumOf { 2 + it.entities.size }
     }
     val scroll = rememberScrollState()
@@ -326,15 +344,18 @@ fun HaAssistantTab(
                 AssistantCard(
                     up = up,
                     window = window,
-                    buttons = card.ids.count(::isInteractive),
+                    buttons = card.ids.count { isInteractive(it, entities) },
                     entered = entered == card.key,
                     onEnter = { entered = card.key },
                     onLeave = { entered = null },
                     minHeight = minHeight,
                     maxHeight = maxHeight,
+                    split = card.splits.isNotEmpty() && weather == null,
                 ) { raised, firstButton, onButtonFocused ->
                     if (weather != null) {
-                        WeatherReading(entities[weather], connection.hourly[weather], connection.daily[weather])
+                        Box(Modifier.padding(vertical = CardBlockPad)) {
+                            WeatherReading(entities[weather], connection.hourly[weather], connection.daily[weather])
+                        }
                     } else {
                         CardContent(card, connection, names, entered == card.key, raised, firstButton, onButtonFocused)
                     }
@@ -547,6 +568,18 @@ private const val FirstPeek = 0.1f
 // Between a card's edge and what's inside it
 private val CardSidePadding = 16.dp
 
+// The cards' spacing, the same for every item, as design/tokens.json's cardVertical, cardRow…
+// (see CardContent): each item is at least a row high, its text centred, items are CardItemGap
+// apart, what's taller than a row (weather, history graphs) has CardBlockPad above and below, about
+// as much as a row leaves around its text, and so has a gauge's bar or a trend graph under its row.
+// A part's heading has CardPartGap more above it. With the card's own padding (CardVertical),
+// text is about as far from the card's top and bottom as from its sides.
+internal val CardVertical = 8.dp
+internal val CardRow = 36.dp
+internal val CardItemGap = 4.dp
+internal val CardBlockPad = 8.dp
+private val CardPartGap = 12.dp
+
 /** Never scrolls to bring something into view: for a scroll that's moved by hand */
 @OptIn(ExperimentalFoundationApi::class)
 private val NoScroll = object : BringIntoViewSpec {
@@ -673,6 +706,8 @@ private fun AssistantCard(
     onLeave: () -> Unit,
     minHeight: Dp? = null,
     maxHeight: Dp? = null,
+    // The content draws its own cards (a block split by titles in [brackets]): no background or padding here
+    split: Boolean = false,
     content: @Composable (raised: Boolean, firstButton: FocusRequester, onButtonFocused: (Int) -> Unit) -> Unit,
 ) {
     val card = remember { FocusRequester() }
@@ -697,6 +732,7 @@ private fun AssistantCard(
     val shape = RoundedCornerShape(12.dp)
     val inner = rememberScrollState()
     ScrollBackOnHomePress(inner)
+    val sideways = remember { SidewaysFocus() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -711,6 +747,9 @@ private fun AssistantCard(
                 val release = event.type == KeyEventType.KeyUp
                 val direction = ArrowDirections[event.key]
                 when {
+                    // Between the buttons of a row, e.g. a climate's presets
+                    entered && (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) &&
+                        sideways.move?.invoke(event.key == Key.DirectionRight, !release) == true -> true
                     // Past the edge: on to the next card that way, if there's one
                     entered && direction != null -> {
                         val edge = when (event.key) {
@@ -769,18 +808,20 @@ private fun AssistantCard(
                 },
             )
             .heightIn(min = minHeight ?: Dp.Unspecified, max = maxHeight ?: Dp.Unspecified)
-            .background(if (entered) RaisedSurface else colors.surfaceVariant, shape)
-            .padding(horizontal = CardSidePadding, vertical = if (maxHeight != null) 0.dp else 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .then(if (split) Modifier else Modifier.background(if (entered) RaisedSurface else colors.surfaceVariant, shape))
+            .padding(horizontal = if (split) 0.dp else CardSidePadding, vertical = if (maxHeight != null || split) 0.dp else CardVertical),
+        verticalArrangement = Arrangement.spacedBy(CardItemGap),
     ) {
         if (maxHeight == null) {
-            content(entered, firstButton) { focusedButton = it }
+            CompositionLocalProvider(LocalSidewaysFocus provides sideways) {
+                content(entered, firstButton) { focusedButton = it }
+            }
         } else {
             // Scrolls inside the card, fading out at its edges; its buttons come into view as they're selected
-            CompositionLocalProvider(LocalBringIntoViewSpec provides MinimalScroll) {
+            CompositionLocalProvider(LocalBringIntoViewSpec provides MinimalScroll, LocalSidewaysFocus provides sideways) {
                 Column(
-                    Modifier.fadingEdges(inner).verticalScroll(inner).padding(vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    Modifier.fadingEdges(inner).verticalScroll(inner).padding(vertical = if (split) 0.dp else CardVertical),
+                    verticalArrangement = Arrangement.spacedBy(CardItemGap),
                 ) {
                     content(entered, firstButton) { focusedButton = it }
                 }
@@ -831,36 +872,85 @@ private const val EnteredCardScale = 1.03f
 private fun CardContent(
     card: SensorCard,
     connection: HaConnection,
-    // The names a dashboard's cards give entities, in place of their own
+    // The names a dashboard's cards give entities, for its history graphs' legends (its rows take theirs from card.labels)
     names: Map<String, String>,
     entered: Boolean,
     raised: Boolean,
     firstButton: FocusRequester,
     onButtonFocused: (Int) -> Unit,
 ) {
-    // What the remote lands on once in the card, in order: buttons and switches
-    val interactive = card.ids.filter(::isInteractive)
-    // A dashboard's cards can have no title
-    if (card.title.isNotEmpty()) CardHeading(card.title)
-    card.ids.forEachIndexed { position, id ->
-        card.subtitles[position]?.let { CardHeading(it, Modifier.padding(top = 8.dp)) }
-        val index = interactive.indexOf(id)
+    @Composable
+    fun Part(places: IntRange, heading: CardTitle?) =
+        CardPart(card, places, heading, connection, names, entered, raised, firstButton, onButtonFocused)
+    if (card.splits.isEmpty()) {
+        // A dashboard's cards can have no title
+        Part(card.ids.indices, card.heading)
+        return
+    }
+    // Split by titles in [brackets]: a card each, one under the other (AssistantCard draws none around them)
+    val starts = listOf(0) + card.splits.keys.sorted()
+    Column(verticalArrangement = Arrangement.spacedBy(PanelItemSpacing)) {
+        starts.forEachIndexed { index, start ->
+            val end = starts.getOrNull(index + 1) ?: card.ids.size
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(if (raised) RaisedSurface else MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
+                    .padding(horizontal = CardSidePadding, vertical = CardVertical),
+                verticalArrangement = Arrangement.spacedBy(CardItemGap),
+            ) {
+                Part(start until end, if (index == 0) card.heading else card.splits[start])
+            }
+        }
+    }
+}
+
+/** The entities at [places] in [card], under [heading], with their parts' headings */
+@Composable
+private fun CardPart(
+    card: SensorCard,
+    places: IntRange,
+    heading: CardTitle?,
+    connection: HaConnection,
+    names: Map<String, String>,
+    entered: Boolean,
+    raised: Boolean,
+    firstButton: FocusRequester,
+    onButtonFocused: (Int) -> Unit,
+) {
+    heading?.let { CardHeading(it) }
+    for (position in places) {
+        val id = card.ids[position]
+        card.subtitles[position]?.let {
+            CardHeading(it, Modifier.padding(top = if (position == places.first && heading == null) 0.dp else CardPartGap))
+        }
+        // The name the dashboard gives it in this place
+        val name = card.labels[position]
+        // Its place among the buttons and switches, by position: an entity can show twice in a dashboard's block
+        val index = if (isInteractive(id, connection.entities)) card.ids.take(position).count { isInteractive(it, connection.entities) } else -1
         card.graphs[id]?.let { graph ->
-            HistoryGraph(connection, graph, names)
-            return@forEachIndexed
+            Box(Modifier.padding(vertical = CardBlockPad)) { HistoryGraph(connection, graph, names) }
+            continue
         }
         if (isHaWeather(id)) {
-            WeatherReading(connection.entities[id], connection.hourly[id], connection.daily[id])
-            return@forEachIndexed
+            Box(Modifier.padding(vertical = CardBlockPad)) {
+                WeatherReading(connection.entities[id], connection.hourly[id], connection.daily[id])
+            }
+            continue
         }
         if (index < 0) {
-            val gauge = card.gauges[id]
-            if (gauge != null) {
-                GaugeReading(id, connection.entities[id], names[id], gauge)
-            } else {
-                SensorReading(id, connection.entities[id], names[id])
+            val gauge = card.gauges[position]
+            val trend = card.trends[position]
+            when {
+                gauge != null -> GaugeReading(id, connection.entities[id], name, gauge)
+                trend != null -> TrendReading(connection, id, name, trend)
+                else -> SensorReading(id, connection.entities[id], name, modifier = Modifier.heightIn(min = CardRow))
             }
-            return@forEachIndexed
+            continue
+        }
+        if (isHaClimate(id)) {
+            ClimateReading(connection, id, name, card.presets[position], entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
+            continue
         }
         val modifier = Modifier
             .then(if (index == 0) Modifier.focusRequester(firstButton) else Modifier)
@@ -868,30 +958,191 @@ private fun CardContent(
             // Only once gone into the card
             .focusProperties { canFocus = entered }
         if (isHaToggle(id)) {
-            ToggleRow(connection, id, names[id], modifier)
+            ToggleRow(connection, id, name, modifier)
         } else if (isHaSelect(id)) {
-            SelectRow(connection, id, names[id], modifier)
+            SelectRow(connection, id, name, modifier)
         } else {
-            ActionButton(connection, id, name = names[id], raised = raised, modifier = modifier)
+            ActionButton(connection, id, name = name, raised = raised, modifier = modifier)
         }
     }
 }
 
-/** A card's title, or the title of a part of it */
+/**
+ * A card's title, or the title of a part of it, one row high: with its icon, if a heading card
+ * gives it one, and smaller in Home Assistant's "subtitle" style
+ */
 @Composable
-private fun CardHeading(text: String, modifier: Modifier = Modifier) {
-    Text(
-        text,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier.padding(bottom = 2.dp),
-    )
+private fun CardHeading(heading: CardTitle, modifier: Modifier = Modifier) {
+    val color = if (heading.small) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+    Row(
+        modifier = modifier.heightIn(min = CardRow),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        heading.icon?.let { MdiIcon(it, size = if (heading.small) 18.dp else 22.dp, color = color) }
+        if (heading.text.isNotEmpty()) {
+            Text(
+                heading.text,
+                style = if (heading.small) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleSmall.copy(fontSize = 18.sp),
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 /** Buttons (scenes, scripts, buttons), switches (lights, switches, automations…) and selects: what OK acts on in a card */
-private fun isInteractive(id: String) = isHaAction(id) || isHaToggle(id) || isHaSelect(id)
+private fun isInteractive(id: String, entities: Map<String, HaEntity>) =
+    isHaAction(id) || isHaToggle(id) || isHaSelect(id) || (isHaClimate(id) && presetModes(entities[id]).isNotEmpty())
+
+private fun isHaClimate(id: String) = id.substringBefore('.') == "climate"
+
+/** A climate's presets, e.g. KNX's "comfort", "standby", "economy" and "building_protection" */
+private fun presetModes(entity: HaEntity?): List<String> =
+    entity?.attributes?.optJSONArray("preset_modes")?.let { list -> (0 until list.length()).mapNotNull { list.optString(it).ifEmpty { null } } }.orEmpty()
+
+/**
+ * The presets to offer: [configured] as given, else [available] from the least heating to the most
+ * (frost protection, eco, standby, comfort…), those not known after them in their order
+ */
+private fun climatePresets(available: List<String>, configured: List<String>?): List<String> =
+    configured?.takeIf { it.isNotEmpty() } ?: available.withIndex().sortedWith(compareBy({ PresetRanks[it.value] ?: 50 }, { it.index })).map { it.value }
+
+private val PresetRanks = mapOf(
+    "building_protection" to 0, "away" to 1, "economy" to 2, "eco" to 2, "sleep" to 3, "standby" to 4,
+    "home" to 5, "comfort" to 6, "activity" to 7, "boost" to 8, "none" to 60, "auto" to 61,
+)
+
+/** A preset's icon: Home Assistant's, for KNX's and climate's own presets */
+private fun presetIcon(preset: String) = when (preset) {
+    "building_protection" -> "mdi:sun-snowflake-variant"
+    "comfort" -> "mdi:sofa"
+    "economy", "eco" -> "mdi:leaf"
+    "standby" -> "mdi:home-export-outline"
+    "auto" -> "mdi:thermostat-auto"
+    "away" -> "mdi:account-arrow-right"
+    "boost" -> "mdi:rocket-launch"
+    "home" -> "mdi:home"
+    "sleep" -> "mdi:bed"
+    "activity" -> "mdi:motion-sensor"
+    else -> "mdi:circle-medium"
+}
+
+/**
+ * The colour a preset's button is lit in, and its icon and name's on it: frost purple, eco blue,
+ * standby green, comfort orange, auto white with dark text (the user's choice, 2026-12-01); others
+ * as a switch that's on
+ */
+private fun presetColors(preset: String, dark: Color): Pair<Color, Color> = when (preset) {
+    "building_protection" -> PresetFrost to Color.White
+    "economy", "eco" -> PresetEco to Color.White
+    "standby" -> PresetStandby to Color.White
+    "comfort" -> PresetComfort to Color.White
+    "auto" -> PresetAuto to dark
+    else -> SwitchOn to SwitchKnob
+}
+
+/** A preset's name, short enough for its button: "Frost" for KNX's building protection */
+private fun presetLabel(preset: String) = when (preset) {
+    "building_protection" -> "Frost"
+    "economy", "eco" -> "Eco"
+    else -> preset.replace('_', ' ').replaceFirstChar { it.uppercase() }
+}
+
+/**
+ * Left and Right inside a card gone into: a row of several buttons (a climate's presets) moves
+ * between them, and only leaves the card past its ends. [move] is set while one of its buttons is
+ * selected: it answers whether there's a button that way, and goes there if [go].
+ */
+private class SidewaysFocus {
+    var move: ((right: Boolean, go: Boolean) -> Boolean)? = null
+}
+
+private val LocalSidewaysFocus = staticCompositionLocalOf<SidewaysFocus?> { null }
+
+/**
+ * A climate entity: its reading, then a button for each of its presets (KNX's operating modes,
+ * e.g. frost protection, eco, standby, comfort), the one it's on lit. Once in its card, Left and
+ * Right move between them, and OK puts it on the one selected. [requester] lands on the current
+ * preset, and [onFocused] tells the card one of them is selected.
+ */
+@Composable
+private fun ClimateReading(
+    connection: HaConnection,
+    id: String,
+    name: String?,
+    configured: List<String>?,
+    entered: Boolean,
+    requester: FocusRequester?,
+    onFocused: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = MaterialTheme.colorScheme
+    val entity = connection.entities[id]
+    val presets = climatePresets(presetModes(entity), configured)
+    val current = entity?.attributes?.optString("preset_mode")?.ifEmpty { null }
+    val ready = connection.session != null
+    val sideways = LocalSidewaysFocus.current
+    val requesters = remember(presets) { presets.map { FocusRequester() } }
+    var focusedIndex by remember { mutableIntStateOf(-1) }
+    Column(Modifier.padding(bottom = if (presets.isEmpty()) 0.dp else CardBlockPad)) {
+        SensorReading(id, entity, name, modifier = Modifier.heightIn(min = CardRow))
+        if (presets.isEmpty()) return@Column
+        val landing = presets.indexOf(current).coerceAtLeast(0)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            presets.forEachIndexed { index, preset ->
+                val on = preset == current
+                val (fill, onFill) = presetColors(preset, colors.inverseOnSurface)
+                Surface(
+                    onClick = { connection.setPreset(id, preset, scope, context) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (index == landing && requester != null) Modifier.focusRequester(requester) else Modifier)
+                        .focusRequester(requesters[index])
+                        .onFocusChanged { state ->
+                            if (state.isFocused) {
+                                focusedIndex = index
+                                onFocused()
+                                sideways?.move = { right, go ->
+                                    val target = index + if (right) 1 else -1
+                                    (target in presets.indices).also { if (it && go) runCatching { requesters[target].requestFocus() } }
+                                }
+                            } else if (focusedIndex == index) {
+                                focusedIndex = -1
+                                sideways?.move = null
+                            }
+                        }
+                        // Only once gone into the card
+                        .focusProperties { canFocus = entered },
+                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+                    border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, colors.onSurface))),
+                    colors = ClickableSurfaceDefaults.colors(
+                        containerColor = if (on) fill else RaisedSurface,
+                        contentColor = when {
+                            on -> onFill
+                            ready -> colors.onSurface
+                            else -> colors.onSurface.copy(alpha = 0.5f)
+                        },
+                        focusedContainerColor = if (on) fill else colors.onSurface,
+                        focusedContentColor = if (on) onFill else colors.inverseOnSurface,
+                    ),
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 2.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        MdiIcon(presetIcon(preset), color = LocalContentColor.current)
+                        Text(presetLabel(preset), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * A light, switch, fan or input boolean: a sensor row with a switch at its end, showing whether
@@ -919,7 +1170,7 @@ private fun ToggleRow(connection: HaConnection, id: String, name: String?, modif
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = ToggleRowInset, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = CardRow).padding(horizontal = ToggleRowInset, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -972,7 +1223,7 @@ private fun SelectRow(connection: HaConnection, id: String, name: String?, modif
         ),
     ) {
         Row(
-            modifier = Modifier.padding(start = ToggleRowInset, end = ToggleRowInset - 4.dp, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier.heightIn(min = CardRow).padding(start = ToggleRowInset, end = ToggleRowInset - 4.dp, top = 4.dp, bottom = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1069,7 +1320,7 @@ private fun ActionButton(connection: HaConnection, id: String, name: String?, ra
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.heightIn(min = CardRow).padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

@@ -1,5 +1,6 @@
 package com.evofactory.homeboard
 
+import androidx.compose.ui.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -24,6 +25,15 @@ class HaDashboard(val views: List<DashboardView>, val names: Map<String, String>
 }
 
 class DashboardView(val title: String, val cards: List<SensorCard>)
+
+/**
+ * A heading of a card or of a part of it: Home Assistant's heading card shows an [icon] before it,
+ * and its "subtitle" style ([small]) is smaller than its "title" style, as other cards' titles are
+ */
+data class CardTitle(val text: String, val icon: String? = null, val small: Boolean = false)
+
+/** A tile card's trend graph: its entity's history over the last [hours], in the tile's [color] if it has one */
+class HaTrend(val hours: Double, val color: Color?)
 
 /**
  * What the Assistant tab and the Home tab's panel show of Home Assistant: each a [dashboard] (its
@@ -87,40 +97,72 @@ fun parseDashboard(config: JSONObject?): HaDashboard? {
 
 private class CardBuilder(private val prefix: String, private val names: MutableMap<String, String>, private val skipped: MutableSet<String>) {
     val cards = mutableListOf<SensorCard>()
-    private var title: String? = null
+    private var title: CardTitle? = null
     private val ids = mutableListOf<String>()
-    private val subtitles = mutableMapOf<Int, String>()
-    private val gauges = mutableMapOf<String, HaGauge>()
+    private val subtitles = mutableMapOf<Int, CardTitle>()
+    private val gauges = mutableMapOf<Int, HaGauge>()
     private val graphs = mutableMapOf<String, HaGraph>()
+    private val trends = mutableMapOf<Int, HaTrend>()
+    private val presets = mutableMapOf<Int, List<String>>()
+    private val labels = mutableMapOf<Int, String>()
+    private val splits = mutableMapOf<Int, CardTitle>()
 
-    fun add(id: String?, name: String? = null) {
-        if (id == null || !id.contains('.')) return
-        if (id !in ids) ids += id
-        if (name != null) names[id] = name
+    /**
+     * An entity, in its place: one shown twice in a block shows twice, as on the dashboard (a stack
+     * repeating an entity of its section used to come out empty). Its place in [ids], null if it isn't an entity.
+     */
+    fun add(id: String?, name: String? = null): Int? {
+        if (id == null || !id.contains('.')) return null
+        ids += id
+        if (name != null) {
+            names[id] = name
+            labels[ids.size - 1] = name
+        }
+        return ids.size - 1
     }
 
     /** Ends the card being built, if it has anything; a heading with nothing after it is dropped */
     fun close() {
         if (ids.isNotEmpty()) {
-            cards += SensorCard("$prefix-${cards.size}", title.orEmpty(), ids.toList(), subtitles.filterKeys { it < ids.size }, gauges.toMap(), graphs.toMap())
+            cards += SensorCard(
+                "$prefix-${cards.size}", title?.text.orEmpty(), ids.toList(), subtitles.filterKeys { it < ids.size }, gauges.toMap(), graphs.toMap(),
+                titleIcon = title?.icon, titleSmall = title?.small == true, trends = trends.toMap(), presets = presets.toMap(), labels = labels.toMap(),
+                splits = splits.filterKeys { it < ids.size },
+            )
         }
         title = null
         ids.clear()
         subtitles.clear()
         gauges.clear()
         graphs.clear()
+        trends.clear()
+        presets.clear()
+        labels.clear()
+        splits.clear()
     }
 
-    /** A heading: the card's title at its top, otherwise the title of the part that follows */
-    private fun heading(text: String?) {
-        if (text == null) return
-        if (ids.isEmpty() && subtitles.isEmpty() && title == null) title = text else subtitles[ids.size] = text
+    /**
+     * A heading: the card's title at its top, otherwise the title of the part that follows. An icon
+     * alone is a heading too. The user's rules (2026-12-02), for any card's title: "(Fans)" shows as
+     * "Fans" in the smaller subtitle style, and "[Fans]" as "Fans" at a title's size, starting a card
+     * of its own below the one before (in the same column), unless it's the first.
+     */
+    private fun heading(text: String?, icon: String? = null, small: Boolean = false) {
+        if (text == null && icon == null) return
+        val (words, mark) = cardTitleMark(text.orEmpty())
+        val heading = CardTitle(words, icon, mark == CardTitleMark.Small || (mark == null && small))
+        when {
+            ids.isEmpty() && subtitles.isEmpty() && splits.isEmpty() && title == null -> title = heading
+            mark == CardTitleMark.Split -> splits[ids.size] = heading
+            else -> subtitles[ids.size] = heading
+        }
     }
 
     fun read(card: JSONObject) {
         when (val type = card.optString("type")) {
             "heading" -> {
-                heading(card.string("heading"))
+                // "title" by default, or the smaller "subtitle"
+                heading(card.string("heading"), card.string("icon"), card.string("heading_style") == "subtitle")
                 card.optJSONArray("badges")?.items()?.forEach { add(entityOf(it)) }
             }
             in Stacks -> {
@@ -136,9 +178,7 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
                 }
             }
             "gauge" -> {
-                val id = card.string("entity")
-                add(id, card.string("name"))
-                if (id != null && id in ids) gauges[id] = parseGauge(card)
+                add(card.string("entity"), card.string("name"))?.let { place -> gauges[place] = parseGauge(card) }
             }
             "history-graph" -> {
                 heading(card.string("title"))
@@ -148,6 +188,19 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
                 val key = "graph:${graphs.size}"
                 ids += key
                 graphs[key] = graph
+            }
+            "tile" -> {
+                val id = card.string("entity") ?: return run { skipped += type }
+                val place = add(id, card.string("name")) ?: return
+                // Its trend graph feature, the only one shown: the others are controls the tile offers
+                val trend = card.optJSONArray("features").objects().firstOrNull { it.string("type") == "trend-graph" }
+                if (trend != null) {
+                    trends[place] = HaTrend(trend.optDouble("hours_to_show").takeIf { it > 0 } ?: 24.0, haColor(card.string("color")))
+                }
+                // The presets its climate-preset-modes feature lists: without a list, all of the entity's show
+                val presetFeature = card.optJSONArray("features").objects().firstOrNull { it.string("type") == "climate-preset-modes" }
+                val presetList = presetFeature?.optJSONArray("preset_modes")?.items()?.filterIsInstance<String>().orEmpty()
+                if (presetList.isNotEmpty()) presets[place] = presetList
             }
             in EntityCards -> {
                 val id = card.string("entity")
@@ -166,9 +219,23 @@ private val ListCards = setOf("entities", "glance")
 
 // Cards showing one entity: shown as its reading, or a button for scenes, scripts and buttons
 private val EntityCards = setOf(
-    "tile", "entity", "sensor", "button", "entity-button", "light", "thermostat", "humidifier",
+    "entity", "sensor", "button", "entity-button", "light", "thermostat", "humidifier",
     "alarm-panel", "media-control", "picture-entity", "plant-status",
 )
+
+enum class CardTitleMark { Small, Split }
+
+/** A card title's mark, and its words without it: "(Fans)" is a small title, "[Fans]" starts a card of its own (see CardBuilder.heading) */
+fun cardTitleMark(text: String): Pair<String, CardTitleMark?> {
+    val trimmed = text.trim()
+    if (trimmed.length < 2) return text to null
+    val inside = trimmed.substring(1, trimmed.length - 1).trim()
+    return when {
+        trimmed.startsWith("(") && trimmed.endsWith(")") -> inside to CardTitleMark.Small
+        trimmed.startsWith("[") && trimmed.endsWith("]") -> inside to CardTitleMark.Split
+        else -> text to null
+    }
+}
 
 /** The entity of a row or badge: "light.kitchen", or { "entity": "light.kitchen" } */
 private fun entityOf(item: Any?): String? = when (item) {

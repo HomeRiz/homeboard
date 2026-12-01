@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -86,16 +89,25 @@ private fun JSONObject.text(key: String): String? = if (isNull(key)) null else o
 // History is read again this often; changes in between are added as they come
 private const val HISTORY_REFRESH_MS = 5 * 60_000L
 
+/** A graph's states as read from Home Assistant, with the changes since, and [now], the graph's right edge */
+private class HistoryState(val now: Long, private val history: Map<String, List<HaHistoryPoint>>, private val live: Map<String, List<HaHistoryPoint>>) {
+    /** [id]'s states from [start] on, each change once, the first its state at [start] */
+    fun series(id: String, start: Long): List<HaHistoryPoint> {
+        val points = (history[id].orEmpty() + live[id].orEmpty()).sortedBy { it.time }
+        val changes = points.filterIndexed { index, point -> index == 0 || points[index - 1].state != point.state }
+        val before = changes.lastOrNull { it.time <= start }?.copy(time = start)
+        return listOfNotNull(before) + changes.filter { it.time > start }
+    }
+}
+
 /**
- * A history graph, as Home Assistant draws it: entities with a unit as lines, one chart per unit,
- * each with its entities below in their line's color; the others (on and off, open and closed,
- * states in words) as a bar per entity, colored by state over time
+ * A graph's states: read from Home Assistant every 5 minutes while connected, with the changes
+ * since added as they come
  */
 @Composable
-fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, String>) {
+private fun rememberHistory(connection: HaConnection, graph: HaGraph): HistoryState {
     val session = connection.session
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val start = now - (graph.hours * 3_600_000).roundToLong()
     var history by remember(graph) { mutableStateOf<Map<String, List<HaHistoryPoint>>>(emptyMap()) }
     // Changes since the history was read
     val live = remember(graph) { mutableStateMapOf<String, List<HaHistoryPoint>>() }
@@ -130,13 +142,21 @@ fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, St
         }
     }
 
-    val series = graph.entities.associate { entity ->
-        val points = (history[entity.id].orEmpty() + live[entity.id].orEmpty()).sortedBy { it.time }
-        // Each change once, from the state at the window's start
-        val changes = points.filterIndexed { index, point -> index == 0 || points[index - 1].state != point.state }
-        val before = changes.lastOrNull { it.time <= start }?.copy(time = start)
-        entity.id to listOfNotNull(before) + changes.filter { it.time > start }
-    }
+    return HistoryState(now, history, live)
+}
+
+/**
+ * A history graph, as Home Assistant draws it: entities with a unit as lines, one chart per unit,
+ * each with its entities below in their line's color; the others (on and off, open and closed,
+ * states in words) as a bar per entity, colored by state over time
+ */
+@Composable
+fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, String>) {
+    val history = rememberHistory(connection, graph)
+    val now = history.now
+    val start = now - (graph.hours * 3_600_000).roundToLong()
+    val series = graph.entities.associate { it.id to history.series(it.id, start) }
+
     // As Home Assistant: a line for what has a unit and a number, a bar for the rest
     val (lineEntities, barEntities) = graph.entities.partition { entity ->
         val state = connection.entities[entity.id]
@@ -189,8 +209,8 @@ fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, St
             }
         }
         barEntities.forEach { entity ->
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                SensorReading(entity.id, connection.entities[entity.id], entity.name ?: names[entity.id])
+            Column {
+                SensorReading(entity.id, connection.entities[entity.id], entity.name ?: names[entity.id], modifier = Modifier.heightIn(min = CardRow))
                 val current = connection.entities[entity.id]
                 // Each state in words, as the entity's reading would say it, e.g. "Open" for a door
                 TimelineBar(series[entity.id].orEmpty(), start, now, colors.onSurface.copy(alpha = 0.12f)) { state ->
@@ -208,6 +228,111 @@ fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, St
         }
     }
 }
+
+/**
+ * A tile with a trend graph, as Home Assistant's tile card draws its trend-graph feature: the
+ * entity's reading, then its values over the last hours as a line, filled faintly below, from the
+ * lowest to the highest, without a scale. Points are averages over about 5 dp of width each, joined
+ * by curves.
+ */
+@Composable
+fun TrendReading(connection: HaConnection, id: String, name: String?, trend: HaTrend) {
+    val graph = remember(id, trend.hours) { HaGraph(listOf(GraphEntity(id, null, null)), trend.hours, null, null, false) }
+    val history = rememberHistory(connection, graph)
+    val start = history.now - (trend.hours * 3_600_000).roundToLong()
+    val points = history.series(id, start)
+    val end = history.now
+    val color = trend.color ?: SwitchOn
+    val greyed = connection.session == null
+    Column(Modifier.padding(bottom = CardBlockPad)) {
+        SensorReading(id, connection.entities[id], name, modifier = Modifier.heightIn(min = CardRow))
+        Canvas(Modifier.fillMaxWidth().height(TrendHeight).alpha(if (greyed) 0.5f else 1f)) {
+            // As Home Assistant's detailed trend: a point per 5 dp of width, at least 10 and one an hour
+            val count = maxOf(10, (size.width / 5.dp.toPx()).toInt(), kotlin.math.ceil(trend.hours).toInt())
+            val values = trendValues(points, start, end, count)
+            val numbers = values.filterNotNull()
+            var low = numbers.minOrNull() ?: return@Canvas
+            var high = numbers.maxOrNull() ?: return@Canvas
+            if (high - low < 1e-9) {
+                low -= 1
+                high += 1
+            }
+            val stroke = 2.dp.toPx()
+            // The lowest value a little above the bottom, so the fill shows under it
+            val top = stroke
+            val bottom = size.height * 0.85f
+            fun place(index: Int, value: Double) = Offset(
+                index.toFloat() / (count - 1) * size.width,
+                top + (1 - ((value - low) / (high - low)).toFloat()) * (bottom - top),
+            )
+            // A line for each run of values: none where the entity had no number
+            val run = mutableListOf<Offset>()
+            fun draw() {
+                if (run.isEmpty()) return
+                val first = run.first()
+                val last = run.last()
+                val line = smoothPath(if (run.size == 1) listOf(first, first.copy(x = first.x + 1)) else run)
+                val fill = Path().apply {
+                    addPath(line)
+                    lineTo(last.x, size.height)
+                    lineTo(first.x, size.height)
+                    close()
+                }
+                drawPath(fill, color.copy(alpha = 0.15f))
+                drawPath(line, color.copy(alpha = 0.8f), style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                run.clear()
+            }
+            values.forEachIndexed { index, value -> if (value != null) run += place(index, value) else draw() }
+            draw()
+        }
+    }
+}
+
+/**
+ * Through [points], curving at each one: straight to the first midpoint, then a curve through each
+ * point to the next midpoint, as Home Assistant's graphs
+ */
+private fun smoothPath(points: List<Offset>): Path = Path().apply {
+    moveTo(points[0].x, points[0].y)
+    for (index in 1 until points.size) {
+        val previous = points[index - 1]
+        val point = points[index]
+        val middle = Offset((previous.x + point.x) / 2, (previous.y + point.y) / 2)
+        if (index == 1) lineTo(middle.x, middle.y) else quadraticTo(previous.x, previous.y, middle.x, middle.y)
+    }
+    lineTo(points.last().x, points.last().y)
+}
+
+/**
+ * The average of the states' values over each of [count] equal stretches from [start] to [end],
+ * weighted by how long each lasted; null for a stretch without any number. The last state lasts until [end].
+ */
+private fun trendValues(points: List<HaHistoryPoint>, start: Long, end: Long, count: Int): List<Double?> {
+    val span = (end - start).coerceAtLeast(1).toDouble()
+    val step = span / count
+    val sums = DoubleArray(count)
+    val weights = DoubleArray(count)
+    points.forEachIndexed { index, point ->
+        val value = point.state.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@forEachIndexed
+        val from = (point.time - start).coerceAtLeast(0).toDouble()
+        val to = minOf(points.getOrNull(index + 1)?.let { (it.time - start).toDouble() } ?: span, span)
+        if (to <= from) return@forEachIndexed
+        var bucket = minOf((from / step).toInt(), count - 1)
+        while (bucket < count) {
+            val bucketStart = bucket * step
+            val overlap = minOf(to, bucketStart + step) - maxOf(from, bucketStart)
+            if (overlap > 0) {
+                sums[bucket] += value * overlap
+                weights[bucket] += overlap
+            }
+            if (bucketStart + step >= to) break
+            bucket++
+        }
+    }
+    return (0 until count).map { if (weights[it] > 0) sums[it] / weights[it] else null }
+}
+
+private val TrendHeight = 40.dp
 
 /**
  * A chart of a graph: its [entities] with their color, and their [lines]' points. Its scale goes

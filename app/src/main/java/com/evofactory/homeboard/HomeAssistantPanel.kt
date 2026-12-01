@@ -151,6 +151,18 @@ class HaConnection {
         }
     }
 
+    /** Puts a climate entity on [preset], if Home Assistant is connected; a failure shows as a toast. Its new state comes back with its updates. */
+    fun setPreset(id: String, preset: String, scope: CoroutineScope, context: Context) {
+        val session = session ?: return notConnected(context)
+        scope.launch {
+            try {
+                session.setPresetMode(id, preset)
+            } catch (e: HaException) {
+                Toast.makeText(context, e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     /** Runs a scene or script or presses a button, unless one is running or Home Assistant isn't connected; a failure shows as a toast */
     fun runAction(id: String, scope: CoroutineScope, context: Context) {
         val session = session ?: return notConnected(context)
@@ -458,8 +470,14 @@ fun HaActionButtons(connection: HaConnection, actionIds: List<String>) {
 
 /** A sensor's icon (in [iconColor], e.g. its line's in a graph), name (or the [name] given to it) and reading, on one line */
 @Composable
-fun SensorReading(id: String, entity: HaEntity?, name: String? = null, iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+fun SensorReading(
+    id: String,
+    entity: HaEntity?,
+    name: String? = null,
+    iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         MdiIcon(entity?.icon ?: "", color = iconColor)
         Text(
             name ?: entity?.name ?: id,
@@ -472,9 +490,18 @@ fun SensorReading(id: String, entity: HaEntity?, name: String? = null, iconColor
         val reading = entity?.reading ?: "—"
         // No unit in a reading that's only a dash
         val unit = entity?.unit?.takeIf { reading.endsWith(" $it") }.orEmpty()
+        // A climate's mode in its colour, e.g. "Heat" in orange before " → 21.0°"
+        val modeColor = when (entity?.state?.takeIf { entity.domain == "climate" }) {
+            "heat" -> ClimateHeat
+            "cool" -> ClimateCool
+            else -> null
+        }
+        val value = reading.removeSuffix(unit)
+        val mode = if (modeColor == null) "" else value.substringBefore(CLIMATE_ARROW)
         Text(
             buildAnnotatedString {
-                append(reading.removeSuffix(unit))
+                if (modeColor != null) withStyle(SpanStyle(color = modeColor)) { append(mode) }
+                append(value.removePrefix(mode))
                 withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Normal)) {
                     append(unit)
                 }

@@ -28,5 +28,16 @@ val HigherSurface = Color(0xFF504E55)
 val SwitchOn = Color(0xFF5A8FD9)
 val SwitchKnob = Color(0xFFEDEBF0)
 
+// A climate preset's button when it's the one on, as design/tokens.json's presetFrost…
+val PresetFrost = Color(0xFF9B6FD6)
+val PresetEco = Color(0xFF5A8FD9)
+val PresetStandby = Color(0xFF5FB36A)
+val PresetComfort = Color(0xFFF08C3A)
+val PresetAuto = Color(0xFFEDEBF0)
+
+// A climate's mode in its reading, as design/tokens.json's climateHeat and climateCool
+val ClimateHeat = Color(0xFFF08C3A)
+val ClimateCool = Color(0xFF5A8FD9)
+
 /** A step below onSurfaceVariant: figures that are only there if you look for them */
 val FaintText = Color(0xFF6E6C72)

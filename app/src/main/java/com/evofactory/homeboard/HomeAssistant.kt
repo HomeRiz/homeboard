@@ -224,6 +224,16 @@ class HaEntity(
     val temperature: Double? get() = attributes.optDouble("temperature").takeUnless { it.isNaN() }
     val temperatureUnit: String? get() = attributes.string("temperature_unit")
 
+    /** A climate's set temperature, or its range in heat/cool, e.g. "21.0°" or "19.0–24.0°" */
+    private val climateTarget: String?
+        get() {
+            fun value(key: String) = attributes.optDouble(key).takeUnless { it.isNaN() }
+            value("temperature")?.let { return "%.1f°".format(java.util.Locale.ROOT, it) }
+            val low = value("target_temp_low") ?: return null
+            val high = value("target_temp_high") ?: return null
+            return "%.1f–%.1f°".format(java.util.Locale.ROOT, low, high)
+        }
+
     /** The reading as shown, e.g. "12.4 °C" or "Open"; a dash while the sensor has no value */
     val reading: String
         get() = when {
@@ -236,10 +246,8 @@ class HaEntity(
             // Fixed states, e.g. "running_rinse": shown "Running rinse"
             deviceClass == "enum" -> state.words()
             // From dashboards: lights, switches, covers… show their state in words
-            domain == "climate" -> listOfNotNull(
-                state.words(),
-                attributes.optDouble("current_temperature").takeUnless { it.isNaN() }?.let { "%.1f°".format(java.util.Locale.ROOT, it) },
-            ).joinToString(" · ")
+            // Its mode, then the temperature it's set to (a range in heat/cool), e.g. "Heat → 21.0°"
+            domain == "climate" -> listOfNotNull(state.words(), climateTarget).joinToString(CLIMATE_ARROW)
             domain in PersonDomains -> when (state) {
                 "home" -> "Home"
                 "not_home" -> "Away"
@@ -594,9 +602,12 @@ class HaSession internal constructor(private val socket: WebSocket, val baseUrl:
     /** Calls [onSaved] when one of the dashboards at [urlPaths] is saved in Home Assistant; false if Home Assistant won't tell */
     suspend fun followDashboardEdits(urlPaths: Set<String?>, onSaved: () -> Unit): Boolean = try {
         subscribe("subscribe_events", { put("event_type", "lovelace_updated") }) { event ->
-            val data = event.optJSONObject("data")
-            if (data?.string("url_path") in urlPaths) onSaved()
+            // The default dashboard is "lovelace" in the event, but has no url path when read
+            val path = event.optJSONObject("data")?.string("url_path")?.takeUnless { it == "lovelace" }
+            AppLog.d("HomeAssistant", "Dashboard ${path ?: "Overview"} saved in Home Assistant${if (path in urlPaths) "" else ", not shown here"}")
+            if (path in urlPaths) onSaved()
         }
+        AppLog.d("HomeAssistant", "Following edits of ${urlPaths.map { it ?: "Overview" }.sorted().joinToString()}")
         true
     } catch (_: HaException) {
         false
@@ -630,6 +641,9 @@ class HaSession internal constructor(private val socket: WebSocket, val baseUrl:
 
     /** Sets a select or input select to [option], one of its options */
     suspend fun selectOption(entityId: String, option: String) = callService(entityId, "select_option") { put("option", option) }
+
+    /** Puts a climate entity on one of its presets */
+    suspend fun setPresetMode(entityId: String, preset: String) = callService(entityId, "set_preset_mode") { put("preset_mode", preset) }
 
     /** Runs a scene or script, or presses a button */
     suspend fun run(entityId: String) {
@@ -691,3 +705,6 @@ class HaSession internal constructor(private val socket: WebSocket, val baseUrl:
         }
     }
 }
+
+/** Between a climate's mode and the temperature it's set to, in its reading */
+const val CLIMATE_ARROW = " → "
