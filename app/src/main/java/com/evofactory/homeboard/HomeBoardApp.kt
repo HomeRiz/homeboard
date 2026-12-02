@@ -8,5 +8,6 @@ class HomeBoardApp : Application() {
         super.onCreate()
         AppLog.start(this)
         ScreenState.watch(this)
+        TrafficWatch.start()
     }
 }

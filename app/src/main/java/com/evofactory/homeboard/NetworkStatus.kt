@@ -562,6 +562,9 @@ fun NetworkStatusDialog(frigate: FrigateFeed?, homeAssistant: HaConnection?, onO
                 } else {
                     NetworkRow("Status", "No link", ErrorColor)
                 }
+
+                NetworkSection("Traffic")
+                if (TrafficWatch.supported) TrafficGraph() else NetworkRow("Status", "Android doesn't count this TV's traffic", ErrorColor)
             }
         }
         LaunchedEffect(Unit) { ping.requestFocus() }
