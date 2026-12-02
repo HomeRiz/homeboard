@@ -569,16 +569,19 @@ private const val FirstPeek = 0.1f
 private val CardSidePadding = 16.dp
 
 // The cards' spacing, the same for every item, as design/tokens.json's cardVertical, cardRow…
-// (see CardContent): each item is at least a row high, its text centred, items are CardItemGap
-// apart, what's taller than a row (weather, history graphs) has CardBlockPad above and below, about
-// as much as a row leaves around its text, and so has a gauge's bar or a trend graph under its row.
-// A part's heading has CardPartGap more above it. With the card's own padding (CardVertical),
-// text is about as far from the card's top and bottom as from its sides.
-internal val CardVertical = 8.dp
-internal val CardRow = 36.dp
-internal val CardItemGap = 4.dp
-internal val CardBlockPad = 8.dp
-private val CardPartGap = 12.dp
+// (see CardContent), dense (the user, 2026-12-02): each item is at least a row high, its text
+// centred, items are CardItemGap apart, what's taller than a row (weather, history graphs) has
+// CardBlockPad above and below. A row with something under it (a trend graph, a gauge's bar,
+// presets) keeps only the row's space above its text (CardRowInset), the graph CardUnderGap under
+// the text, then CardBlockPad. A part's heading has CardPartGap more above it. The card's own
+// padding is CardVertical.
+internal val CardVertical = 6.dp
+internal val CardRow = 28.dp
+internal val CardItemGap = 2.dp
+internal val CardBlockPad = 4.dp
+private val CardPartGap = 8.dp
+internal val CardRowInset = 4.dp
+internal val CardUnderGap = 2.dp
 
 /** Never scrolls to bring something into view: for a scroll that's moved by hand */
 @OptIn(ExperimentalFoundationApi::class)
@@ -1087,8 +1090,9 @@ private fun ClimateReading(
     val sideways = LocalSidewaysFocus.current
     val requesters = remember(presets) { presets.map { FocusRequester() } }
     var focusedIndex by remember { mutableIntStateOf(-1) }
-    Column(Modifier.padding(bottom = if (presets.isEmpty()) 0.dp else CardBlockPad)) {
-        SensorReading(id, entity, name, modifier = Modifier.heightIn(min = CardRow))
+    Column(Modifier.padding(bottom = if (presets.isEmpty()) 0.dp else CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardUnderGap)) {
+        // With presets under it, the row keeps only its space above the text
+        SensorReading(id, entity, name, modifier = if (presets.isEmpty()) Modifier.heightIn(min = CardRow) else Modifier.padding(top = CardRowInset))
         if (presets.isEmpty()) return@Column
         val landing = presets.indexOf(current).coerceAtLeast(0)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1131,7 +1135,7 @@ private fun ClimateReading(
                     ),
                 ) {
                     Column(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 2.dp, vertical = 4.dp),
+                        Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 2.dp, vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {

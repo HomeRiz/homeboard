@@ -244,8 +244,8 @@ fun TrendReading(connection: HaConnection, id: String, name: String?, trend: HaT
     val end = history.now
     val color = trend.color ?: SwitchOn
     val greyed = connection.session == null
-    Column(Modifier.padding(bottom = CardBlockPad)) {
-        SensorReading(id, connection.entities[id], name, modifier = Modifier.heightIn(min = CardRow))
+    Column(Modifier.padding(bottom = CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardUnderGap)) {
+        SensorReading(id, connection.entities[id], name, modifier = Modifier.padding(top = CardRowInset))
         Canvas(Modifier.fillMaxWidth().height(TrendHeight).alpha(if (greyed) 0.5f else 1f)) {
             // As Home Assistant's detailed trend: a point per 5 dp of width, at least 10 and one an hour
             val count = maxOf(10, (size.width / 5.dp.toPx()).toInt(), kotlin.math.ceil(trend.hours).toInt())

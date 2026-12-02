@@ -72,9 +72,9 @@ private val SeverityColors = mapOf(
 /** A gauge card's entity: its reading, as any sensor's, above a bar from min to max */
 @Composable
 fun GaugeReading(id: String, entity: HaEntity?, name: String?, gauge: HaGauge) {
-    // The bar in the room the row leaves under its text, then as much again under the bar
-    Column(Modifier.padding(bottom = CardBlockPad)) {
-        SensorReading(id, entity, name, modifier = Modifier.heightIn(min = CardRow))
+    // The bar right under the text
+    Column(Modifier.padding(bottom = CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardRowInset)) {
+        SensorReading(id, entity, name, modifier = Modifier.padding(top = CardRowInset))
         GaugeBar(gauge, entity?.state?.toDoubleOrNull())
     }
 }
