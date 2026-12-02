@@ -44,6 +44,7 @@ import okhttp3.ResponseBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
+import java.util.Locale
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -51,9 +52,12 @@ private const val FRIGATE_PORT = 8971
 private const val LOGIN_PATH = "/api/login"
 private const val SOCKET_PATH = "/ws"
 private const val SOCKET_PING_MS = 30_000L
-private const val ALERTS_SHOWN = 50
+// Alerts and detections are asked for this many at a time: the newest, then older ones as the Clips
+// tab nears its end, as far back as Frigate keeps them
+const val ALERTS_PAGE = 50
+// The alerts row shows those of the last days only, and says "No Recent Alerts" without
 const val ALERTS_WITHIN_DAYS = 7
-private const val THUMBNAILS_KEPT = ALERTS_SHOWN * 2
+private const val THUMBNAILS_KEPT = ALERTS_PAGE * 2
 
 // Recordings are saved in pieces of about 10 seconds: an alert younger than this may have none yet
 private const val VIDEO_EXPECTED_WITHIN_S = 60
@@ -119,6 +123,9 @@ enum class FrigateKind(val api: String, val title: String) {
  * going on, or an export, saved in Frigate as a file of its own ([videoPath]), with its [name] and
  * the [caseName] it's filed in.
  */
+/** front_door → Front door */
+fun frigateCameraName(camera: String): String = camera.replace('_', ' ').replaceFirstChar { it.uppercase() }
+
 class FrigateAlert(
     val id: String,
     val camera: String,
@@ -135,7 +142,7 @@ class FrigateAlert(
     val thumbnailPath: String? get() = thumbPath.takeIf { "/clips/" in it }?.let { "/clips/" + it.substringAfter("/clips/") }
 
     /** front_door → Front door */
-    val cameraName: String get() = camera.replace('_', ' ').replaceFirstChar { it.uppercase() }
+    val cameraName: String get() = frigateCameraName(camera)
 
     /** e.g. "Front door · person, car", or an export's name */
     val title: String
@@ -404,11 +411,16 @@ class FrigateClient(private val server: FrigateServer) {
     /** The latest alerts, newest first; throws [FrigateException] */
     suspend fun alerts(): List<FrigateAlert> = reviews(FrigateKind.Alert)
 
-    /** The latest review items of one severity, alert or detection, newest first; throws [FrigateException] */
-    suspend fun reviews(kind: FrigateKind): List<FrigateAlert> {
-        // Without a start, Frigate only gives the last 24 hours
-        val after = System.currentTimeMillis() / 1000 - ALERTS_WITHIN_DAYS * 24 * 3600L
-        return get("/api/review?severity=${kind.api}&limit=$ALERTS_SHOWN&after=$after") { body ->
+    /**
+     * The latest review items of one severity, alert or detection, newest first, a page of them: the
+     * newest, or with [before] those that started before then. Throws [FrigateException].
+     */
+    suspend fun reviews(kind: FrigateKind, before: Double? = null, camera: String? = null): List<FrigateAlert> {
+        // Without a start, Frigate only gives the last 24 hours, and 0.18 takes after=0 as none
+        // (`params.after or 24 hours ago`): 1 is the first it has
+        val range = "after=1" + (before?.let { "&before=" + String.format(Locale.ROOT, "%.6f", it) } ?: "") +
+            (camera?.let { "&cameras=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
+        return get("/api/review?severity=${kind.api}&limit=$ALERTS_PAGE&$range") { body ->
             try {
                 val array = JSONArray(body.string())
                 List(array.length()) { parseAlert(array.getJSONObject(it), kind) }.filterNotNull().sortedByDescending { it.startTime }
@@ -552,11 +564,39 @@ class FrigateClient(private val server: FrigateServer) {
      */
     fun clipUrl(alert: FrigateAlert, padding: FrigateCapture): String {
         alert.videoPath?.let { return server.url + it }
+        val (start, end) = clipWindow(alert, padding)
+        return clipUrl(alert, start, end)
+    }
+
+    /** The times an alert's or detection's clip covers, in seconds since 1970: the alert with [padding] around it, never past now */
+    fun clipWindow(alert: FrigateAlert, padding: FrigateCapture): Pair<Long, Long> {
         val now = System.currentTimeMillis() / 1000.0
         val start = floor(alert.startTime - padding.pre).toLong()
         val end = ceil(alert.endTime?.let { minOf(it + padding.post, now) } ?: now).toLong()
-        return "${server.url}/vod/${alert.camera}/start/$start/end/$end/index.m3u8"
+        return start to end
     }
+
+    /** An alert's or detection's clip covering these times: Frigate puts together the recordings in them, leaving out the gaps between */
+    fun clipUrl(alert: FrigateAlert, start: Long, end: Long): String =
+        "${server.url}/vod/${alert.camera}/start/$start/end/$end/index.m3u8"
+
+    /**
+     * The pieces of recording Frigate has of a camera that overlap these times, oldest first, as
+     * start and end in seconds since 1970: what a clip can be widened to. Throws [FrigateException].
+     */
+    suspend fun recordings(camera: String, after: Double, before: Double): List<Pair<Double, Double>> =
+        get("/api/$camera/recordings?after=${String.format(Locale.ROOT, "%.3f", after)}&before=${String.format(Locale.ROOT, "%.3f", before)}") { body ->
+            try {
+                val array = JSONArray(body.string())
+                List(array.length()) { array.getJSONObject(it) }.mapNotNull { item ->
+                    val start = item.optDouble("start_time").takeIf { !it.isNaN() }
+                    val end = item.optDouble("end_time").takeIf { !it.isNaN() }
+                    if (start != null && end != null) start to end else null
+                }
+            } catch (_: JSONException) {
+                throw FrigateException("Frigate's list of the $camera camera's recordings wasn't the JSON list it should be")
+            }
+        }
 
     private fun clipRange(alert: FrigateAlert): Pair<Long, Long> =
         floor(alert.startTime).toLong() to ceil(alert.endTime ?: (System.currentTimeMillis() / 1000.0)).toLong()

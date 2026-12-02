@@ -1,6 +1,8 @@
 package com.evofactory.homeboard
 
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -28,9 +30,11 @@ fun SubTabRow(
     inset: Dp,
     below: Dp = 4.dp,
     itemModifier: (Int) -> Modifier = { Modifier },
+    // At the row's right end, e.g. the Clips tab's camera filter
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     Row(
-        Modifier
+        (if (trailing != null) Modifier.fillMaxWidth() else Modifier)
             .layout { measurable, constraints ->
                 val placeable = measurable.measure(constraints)
                 val lift = SubTabRowLift.roundToPx()
@@ -41,6 +45,10 @@ fun SubTabRow(
     ) {
         titles.forEachIndexed { index, title ->
             TabButton(title, selected = index == selected, onSelect = { onSelect(index) }, secondary = true, modifier = itemModifier(index))
+        }
+        if (trailing != null) {
+            Spacer(Modifier.weight(1f))
+            trailing()
         }
     }
 }

@@ -1,6 +1,9 @@
 package com.evofactory.homeboard
 
 import android.text.format.DateUtils
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import android.view.SurfaceView
 import android.view.ViewGroup
 import androidx.annotation.OptIn
@@ -28,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
@@ -41,6 +45,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
@@ -99,7 +104,10 @@ import androidx.tv.material3.Button
 import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -121,8 +129,10 @@ private const val CLIP_SEEK_STEP_MS = 10_000L
 // Held, each key repeat (about every 50 ms) moves a 60th of the clip, at least this
 private const val CLIP_HOLD_STEPS = 60L
 private const val CLIP_HOLD_STEP_MIN_MS = 500L
-// In seek mode, this close to the start or the end, Left or Right opens the next clip instead
+// In seek mode, this close to the end, Right widens the clip instead of moving the head
 private const val CLIP_EDGE_MS = 1_000L
+// How long a wider clip may take to be ready
+private const val CLIP_WIDEN_TIMEOUT_MS = 15_000L
 private val CLIP_PROGRESS_HEIGHT = 6.dp
 
 /**
@@ -170,24 +180,126 @@ class FrigateFeed(val client: FrigateClient) {
     // Why the last asking for one of them failed
     var listErrors by mutableStateOf(emptyMap<FrigateKind, String>())
 
+    // The Clips tab shows only this camera's clips; null for every camera's. Not kept: every start
+    // shows them all. The alerts row isn't filtered. Change it with chooseCamera.
+    var camera by mutableStateOf<String?>(null)
+        private set
+
+    // The alerts of [camera], asked for while the Clips tab shows them; the row keeps [alerts]
+    var cameraAlerts by mutableStateOf<List<FrigateAlert>?>(null)
+
+    // Alerts and detections come a page at a time (see loadMore): whether Frigate may have older ones,
+    // which it hasn't once a page comes short, by pagingKey; the lists whose older page is being asked
+    // for; and why asking for one failed
+    private var moreToLoad = emptyMap<String, Boolean>()
+    var loadingMore by mutableStateOf(emptySet<FrigateKind>())
+    var moreErrors by mutableStateOf(emptyMap<FrigateKind, String>())
+
+    /** What the Clips tab shows of a kind, for [camera] */
     fun list(kind: FrigateKind): List<FrigateAlert>? = when (kind) {
-        FrigateKind.Alert -> alerts
+        FrigateKind.Alert -> if (camera == null) alerts else cameraAlerts
         FrigateKind.Detection -> detections
-        FrigateKind.Export -> exports
+        FrigateKind.Export -> camera?.let { name -> exports?.filter { it.camera == name } } ?: exports
+    }
+
+    private fun setList(kind: FrigateKind, list: List<FrigateAlert>) {
+        when (kind) {
+            FrigateKind.Alert -> if (camera == null) alerts = list else cameraAlerts = list
+            FrigateKind.Detection -> detections = list
+            FrigateKind.Export -> exports = list
+        }
+    }
+
+    private fun pagingKey(kind: FrigateKind) = "${kind.api}/${camera ?: ""}"
+
+    /** The cameras the Clips tab can be narrowed to: those in Frigate's configuration, and any with clips, by name */
+    val cameraChoices: List<String>
+        get() {
+            val names = captureTimes.orEmpty().keys.mapTo(HashSet()) { it.substringAfterLast('/') }
+            listOf(alerts, cameraAlerts, detections, exports).forEach { list -> list?.forEach { names += it.camera } }
+            return names.sortedBy { frigateCameraName(it).lowercase() }
+        }
+
+    fun chooseCamera(chosen: String?) {
+        if (chosen == camera) return
+        AppLog.i("Frigate", "Clips tab: " + (chosen?.let { "only $it" } ?: "every camera"))
+        camera = chosen
+        cameraAlerts = null
+        detections = null
+        listErrors = emptyMap()
+        moreErrors = emptyMap()
     }
 
     fun error(kind: FrigateKind): String? = if (kind == FrigateKind.Alert) error else listErrors[kind]
 
     /** Asks Frigate for the detections or the saved clips; the alerts follow on their own */
     suspend fun load(kind: FrigateKind) {
-        if (kind == FrigateKind.Alert || settingsNeeded) return
+        if ((kind == FrigateKind.Alert && camera == null) || settingsNeeded) return
+        val asked = camera
         try {
-            val list = if (kind == FrigateKind.Detection) client.reviews(kind) else client.exports()
-            if (kind == FrigateKind.Detection) detections = list else exports = list
+            val list = if (kind == FrigateKind.Export) client.exports() else client.reviews(kind, camera = asked)
+            // Another camera chosen meanwhile
+            if (camera != asked) return
+            if (kind == FrigateKind.Export) exports = list else setList(kind, newestPage(list, list(kind), pagingKey(kind)))
             listErrors = listErrors - kind
         } catch (e: FrigateException) {
             listErrors = listErrors + (kind to (e.message ?: "Frigate didn't answer"))
         }
+    }
+
+    /** The page before the oldest in the list, added at its end: the Clips tab asks for it as it nears the end, as do the clips full screen */
+    suspend fun loadMore(kind: FrigateKind) {
+        val key = pagingKey(kind)
+        val asked = camera
+        if (kind == FrigateKind.Export || settingsNeeded || moreToLoad[key] != true || kind in loadingMore) return
+        val oldest = list(kind)?.lastOrNull() ?: return
+        loadingMore = loadingMore + kind
+        val older = try {
+            val page = client.reviews(kind, before = oldest.startTime, camera = asked)
+            if (camera != asked) return
+            val current = list(kind) ?: return
+            val known = current.mapTo(HashSet()) { it.id }
+            val older = page.filter { it.id !in known }
+            setList(kind, current + older)
+            moreToLoad = moreToLoad + (key to (page.size >= ALERTS_PAGE))
+            moreErrors = moreErrors - kind
+            AppLog.i("Frigate", "${older.size} older ${kind.api}s" + (older.lastOrNull()?.let { ", back to " + java.time.Instant.ofEpochMilli((it.startTime * 1000).toLong()).atZone(java.time.ZoneId.systemDefault()).toLocalDateTime().withSecond(0).withNano(0) } ?: "") +
+                if (page.size < ALERTS_PAGE) ": all Frigate has" else "")
+            older
+        } catch (e: FrigateException) {
+            moreErrors = moreErrors + (kind to (e.message ?: "Frigate didn't answer"))
+            return
+        } finally {
+            // Before the recordings are checked, which takes a while: the next page can come meanwhile
+            loadingMore = loadingMore - kind
+        }
+        if (kind == FrigateKind.Alert) {
+            // One at a time, as for the newest
+            for (alert in older) {
+                val found = try { client.hasVideo(alert) } catch (_: FrigateException) { break }
+                when {
+                    found == true && alert.id in noVideo -> noVideo -= alert.id
+                    found == false && alert.id !in noVideo -> noVideo += alert.id
+                }
+            }
+        }
+    }
+
+    /** The newest page, then the older ones already loaded past it in [previous], which a refresh keeps */
+    fun newestPage(page: List<FrigateAlert>, previous: List<FrigateAlert>?, key: String = pagingKey(FrigateKind.Alert)): List<FrigateAlert> {
+        val oldest = page.lastOrNull()
+        if (page.size < ALERTS_PAGE || oldest == null) {
+            // A short page is all Frigate has
+            moreToLoad = moreToLoad + (key to false)
+            return page
+        }
+        val ids = page.mapTo(HashSet()) { it.id }
+        val older = previous.orEmpty().filter { it.startTime < oldest.startTime && it.id !in ids }
+        // Unless the same page already turned out to be the last
+        if (moreToLoad[key] == null || (older.isEmpty() && !(moreToLoad[key] == false && previous?.lastOrNull()?.id == oldest.id))) {
+            moreToLoad = moreToLoad + (key to true)
+        }
+        return page + older
     }
 }
 
@@ -208,7 +320,8 @@ fun rememberFrigateFeed(server: FrigateServer, onCertificateAccepted: (String) -
                 val requested = feed.refreshRequests.value
                 try {
                     val latest = feed.client.alerts()
-                    feed.alerts = latest
+                    // The unfiltered alerts, for the row; the Clips tab asks for a camera's itself
+                    feed.alerts = feed.newestPage(latest, feed.alerts, "${FrigateKind.Alert.api}/")
                     feed.error = null
                     feed.lastQueryAt = System.currentTimeMillis()
                     feed.failedQueries = 0
@@ -285,9 +398,10 @@ fun rememberFrigateFeed(server: FrigateServer, onCertificateAccepted: (String) -
 
 /**
  * The Clips tab: Frigate's latest alerts, its detections, or the clips saved in Frigate (its
- * exports), chosen in a row under the top bar's tabs when more than one of [kinds] is on, each on
- * two rows that scroll sideways, newest first. Saved clips filed in cases get a row per case, each
- * titled. OK plays a clip.
+ * exports), chosen in a row under the top bar's tabs when more than one of [kinds] is on, newest
+ * first. Alerts and detections get a titled row per day, older ones coming as the rows near their
+ * end; saved clips filed in cases a row per case; the rows scroll sideways, and up and down. Other
+ * saved clips are on two rows that scroll sideways. OK plays a clip.
  */
 @Composable
 fun FrigateClipsTab(
@@ -309,8 +423,8 @@ fun FrigateClipsTab(
     }
     // Asked again every 30 s while it shows, like the alerts
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(feed, kind) {
-        if (kind == FrigateKind.Alert) return@LaunchedEffect
+    LaunchedEffect(feed, kind, feed.camera) {
+        if (kind == FrigateKind.Alert && feed.camera == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 feed.load(kind)
@@ -332,23 +446,23 @@ fun FrigateClipsTab(
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (kinds.size > 1) {
-            SubTabRow(
-                titles = kinds.map { it.title },
-                selected = kinds.indexOf(kind).coerceAtLeast(0),
-                onSelect = { onKindChange(kinds[it]) },
-                inset = EdgePadding,
-                // Room to move to a name without landing on a tile: 20 in all, with the column's 8
-                below = 12.dp,
-                itemModifier = { index -> Modifier.focusRequester(kindTabs[index]).focusProperties { up = tabFocus } },
-            )
-        }
+        // The lists' names, if more than one, and at the right the camera filter
+        SubTabRow(
+            titles = if (kinds.size > 1) kinds.map { it.title } else emptyList(),
+            selected = kinds.indexOf(kind).coerceAtLeast(0),
+            onSelect = { onKindChange(kinds[it]) },
+            inset = EdgePadding,
+            // Room to move to a name without landing on a tile: 20 in all, with the column's 8
+            below = 12.dp,
+            itemModifier = { index -> Modifier.focusRequester(kindTabs[index]).focusProperties { up = tabFocus } },
+            trailing = { CameraFilter(feed, Modifier.focusProperties { up = tabFocus }) },
+        )
         val shown = feed.list(kind)
         val problem = feed.error(kind)
         val content = Modifier.weight(1f).fillMaxWidth()
         when {
             shown == null -> AlertsMessage(problem ?: "Loading…", content, isError = problem != null)
-            shown.isEmpty() && problem == null -> AlertsMessage(emptyText(kind), content)
+            shown.isEmpty() && problem == null -> AlertsMessage(emptyText(kind, feed.camera), content)
             else -> Column(modifier = content) {
                 if (problem != null) {
                     Text(
@@ -360,8 +474,10 @@ fun FrigateClipsTab(
                         modifier = Modifier.padding(start = EdgePadding, end = EdgePadding, bottom = PanelItemSpacing),
                     )
                 }
-                if (kind == FrigateKind.Export && shown.any { it.caseName != null }) {
-                    CaseRows(feed, shown, Modifier.weight(1f).fillMaxWidth())
+                if (kind != FrigateKind.Export) {
+                    SectionRows(feed, kind, daySections(shown), byDay = true, Modifier.weight(1f).fillMaxWidth())
+                } else if (shown.any { it.caseName != null }) {
+                    SectionRows(feed, kind, caseSections(shown), byDay = false, Modifier.weight(1f).fillMaxWidth())
                 } else {
                     TwoRowGrid(
                         items = shown,
@@ -377,38 +493,129 @@ fun FrigateClipsTab(
     }
 }
 
-private fun emptyText(kind: FrigateKind) = when (kind) {
-    FrigateKind.Alert -> "No alerts in the last $ALERTS_WITHIN_DAYS days"
-    FrigateKind.Detection -> "No detections in the last $ALERTS_WITHIN_DAYS days"
-    FrigateKind.Export -> "No clips saved in Frigate. Clips exported in Frigate's Export page show here."
+private fun emptyText(kind: FrigateKind, camera: String?): String {
+    val from = camera?.let { " from ${frigateCameraName(it)}" } ?: ""
+    return when (kind) {
+        FrigateKind.Alert -> "No alerts$from kept in Frigate"
+        FrigateKind.Detection -> "No detections$from kept in Frigate"
+        FrigateKind.Export -> if (camera == null) "No clips saved in Frigate. Clips exported in Frigate's Export page show here." else "No clips$from saved in Frigate"
+    }
 }
 
 /**
- * Saved clips by case, one row per case that scrolls sideways, each titled with the case's name;
- * those in no case first, without a title. The rows scroll up and down, two showing at a time.
+ * At the right of the Clips tab's list names: every camera's clips, or one camera's, chosen in a menu
+ * that OK opens. Brighter while it narrows the lists, so it's seen.
  */
 @Composable
-private fun CaseRows(feed: FrigateFeed, clips: List<FrigateAlert>, modifier: Modifier) {
-    // Runs of clips in the same case, in the list's order (see FrigateClient.exports)
-    val sections = remember(clips) {
-        clips.fold(mutableListOf<MutableList<FrigateAlert>>()) { runs, clip ->
-            val run = runs.lastOrNull()
-            if (run != null && run.last().caseName == clip.caseName) run.add(clip) else runs.add(mutableListOf(clip))
-            runs
+private fun CameraFilter(feed: FrigateFeed, modifier: Modifier) {
+    var menu by remember { mutableStateOf(false) }
+    val choices = feed.cameraChoices
+    Box {
+        TabButton(
+            (feed.camera?.let { frigateCameraName(it) } ?: "All cameras") + " ▾",
+            selected = feed.camera != null,
+            onSelect = { menu = true },
+            secondary = true,
+            modifier = modifier,
+        )
+        if (menu) {
+            val all = listOf<String?>(null) + choices
+            ContextMenu(
+                title = null,
+                actions = all.map { camera ->
+                    val name = camera?.let { frigateCameraName(it) } ?: "All cameras"
+                    MenuAction(if (camera == feed.camera) "✓  $name" else name) { feed.chooseCamera(camera) }
+                },
+                onDismiss = { menu = false },
+                placement = MenuPlacement.Below,
+                initialIndex = all.indexOf(feed.camera).coerceAtLeast(0),
+            )
         }
+    }
+}
+
+/** A titled run of clips in a list's order: a day's alerts or detections, or a case's saved clips */
+private class ClipSection(val key: String, val title: String?, val clips: List<FrigateAlert>)
+
+/** Runs of clips in the same case, in the list's order (see FrigateClient.exports); those in none come first, untitled */
+private fun caseSections(clips: List<FrigateAlert>): List<ClipSection> =
+    runs(clips) { it.caseName }.map { ClipSection("case-" + (it.first().caseName ?: ""), it.first().caseName, it) }
+
+/** Runs of clips that started on the same day, in the TV's time zone */
+private fun daySections(clips: List<FrigateAlert>): List<ClipSection> =
+    runs(clips) { it.day }.map { ClipSection("day-" + it.first().day, null, it) }
+
+private fun <K> runs(clips: List<FrigateAlert>, by: (FrigateAlert) -> K): List<List<FrigateAlert>> =
+    clips.fold(mutableListOf<MutableList<FrigateAlert>>()) { runs, clip ->
+        val run = runs.lastOrNull()
+        if (run != null && by(run.last()) == by(clip)) run.add(clip) else runs.add(mutableListOf(clip))
+        runs
+    }
+
+/** The day a clip started on, in the TV's time zone */
+private val FrigateAlert.day: LocalDate
+    get() = Instant.ofEpochMilli((startTime * 1000).toLong()).atZone(ZoneId.systemDefault()).toLocalDate()
+
+/** "Today", "Yesterday", then e.g. "Monday, November 30" in the TV's language, with the year when it isn't this one */
+@Composable
+private fun dayTitle(day: LocalDate): String {
+    val today = LocalDate.now()
+    return when (day) {
+        today -> "Today"
+        today.minusDays(1) -> "Yesterday"
+        else -> DateUtils.formatDateTime(
+            LocalContext.current,
+            day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+            DateUtils.FORMAT_SHOW_WEEKDAY or DateUtils.FORMAT_SHOW_DATE,
+        )
+    }
+}
+
+/**
+ * Clips in sections, one row per section that scrolls sideways, each titled: a day's alerts or
+ * detections ([byDay], their tiles giving only the time), or a case's saved clips, those in no case
+ * first, untitled. The rows scroll up and down, two showing at a time. Near the end of alerts or
+ * detections, the next page is asked for; under the last row, what's happening with it.
+ */
+@Composable
+private fun SectionRows(feed: FrigateFeed, kind: FrigateKind, sections: List<ClipSection>, byDay: Boolean, modifier: Modifier) {
+    val listState = rememberLazyListState()
+    // Each row keeps its place while scrolled out of view
+    val rowStates = remember { mutableMapOf<String, LazyListState>() }
+    val requesters = remember { mutableMapOf<String, FocusRequester>() }
+    val nearEnd = remember(sections) { sections.flatMap { it.clips }.takeLast(10).mapTo(HashSet()) { it.id } }
+    // Back from a clip, the selection goes to the tile watched last, as on the two rows
+    LaunchedEffect(feed.returnTo) {
+        val id = feed.returnTo ?: return@LaunchedEffect
+        val sectionIndex = sections.indexOfFirst { section -> section.clips.any { it.id == id } }
+        if (sectionIndex >= 0) {
+            val section = sections[sectionIndex]
+            if (listState.layoutInfo.visibleItemsInfo.none { it.key == section.key }) listState.scrollToItem(sectionIndex)
+            withFrameNanos { }
+            rowStates[section.key]?.let { row ->
+                if (row.layoutInfo.visibleItemsInfo.none { it.key == id }) row.scrollToItem(section.clips.indexOfFirst { it.id == id })
+            }
+            withFrameNanos { } // let the row lay out, so the tile is composed and focusable
+            runCatching { requesters[id]?.requestFocus() }
+        }
+        feed.returnTo = null
     }
     BoxWithConstraints(modifier) {
         // As tall as the two-row grid's tiles, with the title above
         val tileHeight = (maxHeight - EdgePadding) / 2 - 28.dp
         androidx.compose.foundation.lazy.LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize().focusRestorer(),
             verticalArrangement = Arrangement.spacedBy(PanelItemSpacing),
         ) {
             sections.forEach { section ->
-                item(key = "case-" + (section.first().caseName ?: "")) {
+                item(key = section.key) {
+                    // The last row in view, or the one before it: the next page is asked for. Sideways, a
+                    // long day's last tiles wouldn't be reached, so moving down to it is enough
+                    if (byDay && section === sections.last()) LaunchedEffect(section.key, section.clips.size) { feed.loadMore(kind) }
                     Column {
-                        // Those in no case come first, without a title
-                        section.first().caseName?.let { title ->
+                        val title = if (byDay) dayTitle(section.clips.first().day) else section.title
+                        if (title != null) {
                             Text(
                                 title,
                                 style = MaterialTheme.typography.titleMedium,
@@ -418,20 +625,35 @@ private fun CaseRows(feed: FrigateFeed, clips: List<FrigateAlert>, modifier: Mod
                             )
                         }
                         LazyRow(
+                            state = rowStates.getOrPut(section.key) { LazyListState() },
                             modifier = Modifier.fillMaxWidth().height(tileHeight + TileGrowRoom * 2).focusRestorer(),
                             contentPadding = PaddingValues(horizontal = EdgePadding, vertical = TileGrowRoom),
                             horizontalArrangement = Arrangement.spacedBy(TileSpacing),
                         ) {
-                            itemsIndexed(section, key = { _, clip -> clip.id }) { _, clip ->
+                            itemsIndexed(section.clips, key = { _, clip -> clip.id }) { _, clip ->
+                                if (clip.id in nearEnd) LaunchedEffect(clip.id) { feed.loadMore(kind) }
                                 Card(
                                     onClick = { feed.playing = clip },
-                                    modifier = Modifier.height(tileHeight).aspectRatio(16f / 9f),
+                                    modifier = Modifier
+                                        .height(tileHeight)
+                                        .aspectRatio(16f / 9f)
+                                        .focusRequester(requesters.getOrPut(clip.id) { FocusRequester() }),
                                 ) {
-                                    AlertTile(feed.client, clip, hasNoVideo = false)
+                                    AlertTile(feed.client, clip, hasNoVideo = clip.id in feed.noVideo, timeOnly = byDay)
                                 }
                             }
                         }
                     }
+                }
+            }
+            if (kind != FrigateKind.Export && (kind in feed.loadingMore || feed.moreErrors[kind] != null)) {
+                item(key = "end") {
+                    Text(
+                        feed.moreErrors[kind] ?: "Loading older ${kind.api}s…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (kind in feed.loadingMore) MaterialTheme.colorScheme.onSurfaceVariant else ErrorColor,
+                        modifier = Modifier.padding(horizontal = EdgePadding),
+                    )
                 }
             }
         }
@@ -445,6 +667,8 @@ fun FrigateClipPlayer(feed: FrigateFeed, minimizeStreams: Boolean) {
         // The list it came from
         val alerts = feed.list(alert.kind).orEmpty()
         val index = alerts.indexOfFirst { it.id == alert.id }
+        // Going through the clips goes on past the last page
+        LaunchedEffect(alert.id) { if (index >= alerts.size - 5) feed.loadMore(alert.kind) }
         ClipPlayer(
             client = feed.client,
             alert = alert,
@@ -461,11 +685,16 @@ fun FrigateClipPlayer(feed: FrigateFeed, minimizeStreams: Boolean) {
     }
 }
 
-/** What the row above the app tiles shows; empty if there's nothing to go up to */
-val FrigateFeed.rowAlerts: List<FrigateAlert> get() = if (settingsNeeded) emptyList() else alerts.orEmpty()
+/** What the row above the app tiles shows, the alerts of the last days; empty if there's nothing to go up to */
+val FrigateFeed.rowAlerts: List<FrigateAlert>
+    get() {
+        if (settingsNeeded) return emptyList()
+        val since = System.currentTimeMillis() / 1000.0 - ALERTS_WITHIN_DAYS * 24 * 3600
+        return alerts.orEmpty().filter { (it.endTime ?: Double.MAX_VALUE) > since }
+    }
 
-/** Frigate answered and has nothing: not while it's unreachable, when there's no knowing */
-val FrigateFeed.noRecentAlerts: Boolean get() = alerts?.isEmpty() == true && error == null && !settingsNeeded
+/** Frigate answered and has nothing in the last days: not while it's unreachable, when there's no knowing */
+val FrigateFeed.noRecentAlerts: Boolean get() = alerts != null && rowAlerts.isEmpty() && error == null && !settingsNeeded
 
 /** The same alerts as the Alerts tab, in one row the size of the app tiles. */
 @kotlin.OptIn(ExperimentalFoundationApi::class)
@@ -630,7 +859,7 @@ private fun AlertsMessage(text: String, modifier: Modifier, isError: Boolean = f
 }
 
 @Composable
-private fun AlertTile(client: FrigateClient, alert: FrigateAlert, hasNoVideo: Boolean) {
+private fun AlertTile(client: FrigateClient, alert: FrigateAlert, hasNoVideo: Boolean, timeOnly: Boolean = false) {
     val thumbnail by produceState<ImageBitmap?>(null, alert.id) { value = client.thumbnail(alert) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         thumbnail?.let {
@@ -653,7 +882,7 @@ private fun AlertTile(client: FrigateClient, alert: FrigateAlert, hasNoVideo: Bo
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                alertTime(alert),
+                alertTime(alert, timeOnly),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -664,13 +893,13 @@ private fun AlertTile(client: FrigateClient, alert: FrigateAlert, hasNoVideo: Bo
     }
 }
 
-/** e.g. "14:32" today, "Oct 30, 14:32" before; in the TV's language and 12 or 24-hour clock */
+/** e.g. "14:32" today, "Oct 30, 14:32" before, only the time with [timeOnly]; in the TV's language and 12 or 24-hour clock */
 @Composable
-private fun alertTime(alert: FrigateAlert): String {
+private fun alertTime(alert: FrigateAlert, timeOnly: Boolean = false): String {
     val context = LocalContext.current
     val millis = (alert.startTime * 1000).toLong()
     val flags = DateUtils.FORMAT_SHOW_TIME or
-        if (DateUtils.isToday(millis)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+        if (timeOnly || DateUtils.isToday(millis)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
     val time = DateUtils.formatDateTime(context, millis, flags)
     return if (alert.endTime == null) "$time · going on" else time
 }
@@ -679,7 +908,10 @@ private fun alertTime(alert: FrigateAlert): String {
  * An alert's clip, full screen, with its sound if it was recorded. Left opens the newer alert and
  * right the older one, Back closes. OK or Up opens seek mode: there OK pauses and plays, Left and
  * Right move the play head 10 s and the clip goes there, holding them moves it on until they're let
- * go, and Back or Down leaves it. ⏩ and ⏪ change the speed, 1×, 2× or 4×, and ⏯ pauses, in either.
+ * go, and Back or Down leaves it. A press of Left that would go past the clip's start asks Frigate for
+ * the recording before it and goes back as far as there is; Right at the end adds up to 10 s of the
+ * recording after it and goes on from where it is. Where Frigate has nothing more, a red mark shows
+ * at that end of the bar. ⏩ and ⏪ change the speed, 1×, 2× or 4×, and ⏯ pauses, in either.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -703,6 +935,15 @@ private fun ClipPlayer(
     var head by remember { mutableStateOf<Long?>(null) }
     var speed by remember { mutableFloatStateOf(1f) }
     var playing by remember { mutableStateOf(true) }
+    // The times the clip covers at Frigate, in seconds since 1970, which Left at its start and Right at
+    // its end widen in seek mode; null for saved clips, which are files
+    var window by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    // Frigate has no recording before the clip's start, or past its end: a red mark at that end of the bar
+    var noneBefore by remember { mutableStateOf(false) }
+    var noneAfter by remember { mutableStateOf(false) }
+    // Asking Frigate for a wider clip, until it plays
+    var extending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     val frame = remember { AspectRatioFrameLayout(context).apply { resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT } }
     val video = remember {
@@ -731,12 +972,16 @@ private fun ClipPlayer(
         showingVideo = false
         seeking = false
         head = null
+        noneBefore = false
+        noneAfter = false
+        extending = false
         // The cameras stop for the clip, but on older TVs their decoders are only free once their
         // players have finished releasing, which can take longer than Media3 waits
         if (minimizeStreams) playerWatch.awaitOthersGone { status = "Waiting for other decoders to release…" }
         status = null
         val padding = if (alert.kind == FrigateKind.Export) FrigateCapture.None else LauncherPrefs(context).clipPadding
-        player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, padding)))
+        window = if (alert.videoPath == null) client.clipWindow(alert, padding) else null
+        player.setMediaItem(MediaItem.fromUri(window?.let { client.clipUrl(alert, it.first, it.second) } ?: client.clipUrl(alert, padding)))
         player.playWhenReady = true
         player.prepare()
     }
@@ -782,6 +1027,89 @@ private fun ClipPlayer(
     fun togglePlay() {
         if (ended) player.seekTo(0)
         player.playWhenReady = ended || !player.playWhenReady
+    }
+    // Plays the clip of these times instead, then goes where [target] says given its length and the
+    // old one's, playing if it was
+    suspend fun widenTo(start: Long, end: Long, target: (length: Long, old: Long) -> Long) {
+        val old = player.duration
+        val wasPlaying = player.playWhenReady
+        AppLog.i("FrigateClip", "${alert.id}: widened to $start–$end, " + window.let { "${(it?.first ?: start) - start} s before and ${end - (it?.second ?: end)} s after" })
+        window = start to end
+        player.playWhenReady = false
+        player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, start, end)))
+        player.prepare()
+        // Ready once its length is known
+        withTimeoutOrNull(CLIP_WIDEN_TIMEOUT_MS) {
+            while (player.playerError == null && (player.playbackState != Player.STATE_READY || player.duration == C.TIME_UNSET)) delay(20)
+        }
+        val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: return
+        player.seekTo(target(length, old).coerceIn(0L, length))
+        player.playWhenReady = wasPlaying
+    }
+    // A press past the start, [step] back from [at]: as much of it as Frigate has before the clip, landing at its start
+    fun widenBefore(at: Long, step: Long) {
+        val (start, end) = window ?: run {
+            // A saved clip's file has nothing before it
+            noneBefore = true
+            player.seekTo(0)
+            return
+        }
+        val wanted = start - ceil((step - at) / 1000.0).toLong()
+        extending = true
+        scope.launch {
+            try {
+                val found = try {
+                    client.recordings(alert.camera, wanted.toDouble(), start.toDouble())
+                } catch (_: FrigateException) {
+                    player.seekTo(0)
+                    return@launch
+                }
+                val earliest = found.filter { it.second > wanted }.minOfOrNull { it.first }
+                if (earliest == null || earliest >= start - 0.5) {
+                    AppLog.i("FrigateClip", "${alert.id}: Frigate has no recording in the ${start - wanted} s before the clip")
+                    noneBefore = true
+                    player.seekTo(0)
+                    return@launch
+                }
+                noneBefore = earliest > wanted + 0.5
+                // At the wider clip's start, whatever Frigate added: it starts on a keyframe, so the
+                // step's exact place can be a second or two in, which looks like a failed step
+                widenTo(maxOf(wanted, floor(earliest).toLong()), end) { _, _ -> 0L }
+            } finally {
+                extending = false
+            }
+        }
+    }
+    // A press at the end: up to [step] of the recording after the clip, never past now, going on from [at]
+    fun widenAfter(at: Long, step: Long) {
+        val (start, end) = window ?: run {
+            noneAfter = true
+            return
+        }
+        val wanted = minOf(end + step / 1000, System.currentTimeMillis() / 1000)
+        extending = true
+        scope.launch {
+            try {
+                val found = if (wanted > end) {
+                    try {
+                        client.recordings(alert.camera, end.toDouble(), wanted.toDouble())
+                    } catch (_: FrigateException) {
+                        return@launch
+                    }
+                } else emptyList()
+                val latest = found.filter { it.first < wanted }.maxOfOrNull { it.second }
+                if (latest == null || latest <= end + 0.5) {
+                    AppLog.i("FrigateClip", "${alert.id}: Frigate has no recording after the clip yet")
+                    noneAfter = true
+                    return@launch
+                }
+                noneAfter = latest < wanted - 0.5
+                // The same start: the same place
+                widenTo(start, minOf(wanted, ceil(latest).toLong())) { _, _ -> at }
+            } finally {
+                extending = false
+            }
+        }
     }
     fun changeSpeed(step: Int) {
         val next = CLIP_SPEEDS.getOrElse(CLIP_SPEEDS.indexOf(speed) + step) { return }
@@ -830,16 +1158,18 @@ private fun ClipPlayer(
                             val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }
                             val next = if (forward) older else newer
                             val at = head ?: player.currentPosition
-                            // Nothing left to seek that way: a fresh press opens the next clip, as outside seek mode.
-                            // A held key stops at the end instead of running on into other clips.
-                            val atEdge = if (forward) ended || (length != null && at >= length - CLIP_EDGE_MS) else at <= CLIP_EDGE_MS
                             when {
                                 !seeking -> if (down) next?.let(onOpen)
-                                first && atEdge && next != null -> {
-                                    AppLog.i("FrigateClip", "${alert.id}: at the ${if (forward) "end" else "start"} in seek mode, opening the ${if (forward) "older" else "newer"} clip")
-                                    onOpen(next)
+                                length == null || extending -> Unit
+                                // A fresh press past the start widens the clip back; at the end, on. Held, the head stops there.
+                                first && !forward && at < CLIP_SEEK_STEP_MS -> {
+                                    head = null
+                                    widenBefore(at, CLIP_SEEK_STEP_MS)
                                 }
-                                length == null -> Unit
+                                first && forward && (ended || at >= length - CLIP_EDGE_MS) -> {
+                                    head = null
+                                    widenAfter(at, CLIP_SEEK_STEP_MS)
+                                }
                                 // A press moves 10 s; held, every repeat moves on, crossing the clip in about 3 s
                                 down -> {
                                     val step = if (first) CLIP_SEEK_STEP_MS else maxOf(CLIP_HOLD_STEP_MIN_MS, length / CLIP_HOLD_STEPS)
@@ -882,7 +1212,7 @@ private fun ClipPlayer(
                 Modifier.align(Alignment.TopStart).padding(EdgePadding),
             )
             status?.let { ClipLabel(it) }
-            if (status == null && !showingVideo) ClipStarting()
+            if (status == null && (!showingVideo || extending)) ClipStarting()
             if (status == null && showingVideo && !playing && !ended) {
                 MdiIcon("mdi:play", size = 72.dp, color = Color.White)
             }
@@ -897,7 +1227,7 @@ private fun ClipPlayer(
                 }
                 if (ended && !seeking) NotLiveMark(Modifier.padding(EdgePadding), size = 36.dp)
                 if (showingVideo) {
-                    if (seeking) ClipSeekBar(player, alert, head) else ClipProgress(player, alert)
+                    if (seeking) ClipSeekBar(player, alert, head, noneBefore, noneAfter) else ClipProgress(player, alert)
                 }
             }
         }
@@ -937,7 +1267,7 @@ private fun ClipStarting() {
 
 /** Seek mode's bar along the bottom: the time, the play head, and the clip's length. [head] is where Left or Right holds it, else it's where the clip is. */
 @Composable
-private fun ClipSeekBar(player: Player, alert: FrigateAlert, head: Long?, modifier: Modifier = Modifier) {
+private fun ClipSeekBar(player: Player, alert: FrigateAlert, head: Long?, noneBefore: Boolean, noneAfter: Boolean, modifier: Modifier = Modifier) {
     val position by produceState(player.currentPosition to player.duration, player, alert.id) {
         while (true) {
             value = player.currentPosition to player.duration
@@ -963,9 +1293,17 @@ private fun ClipSeekBar(player: Player, alert: FrigateAlert, head: Long?, modifi
             Box(Modifier.fillMaxWidth().height(6.dp).background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(3.dp)))
             Box(Modifier.fillMaxWidth(fraction).height(6.dp).background(Color.White, RoundedCornerShape(3.dp)))
             Box(Modifier.offset(x = maxWidth * fraction - 11.dp).size(22.dp).background(Color.White, CircleShape))
+            // Frigate has no recording past this end: over the head, which stops there
+            if (noneBefore) NoMoreMark(Modifier.offset(x = (-2).dp))
+            if (noneAfter) NoMoreMark(Modifier.offset(x = maxWidth - 3.dp))
         }
         Text(clipTime(length), style = digits, textAlign = TextAlign.End, modifier = Modifier.widthIn(min = 56.dp))
     }
+}
+
+@Composable
+private fun NoMoreMark(modifier: Modifier) {
+    Box(modifier.size(width = 5.dp, height = 30.dp).background(ErrorColor, RoundedCornerShape(1.5.dp)))
 }
 
 /** "0:12", "1:02:03" */
