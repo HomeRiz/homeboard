@@ -1061,10 +1061,9 @@ private fun ClipPlayer(
         if (ended) player.seekTo(0)
         player.playWhenReady = ended || !player.playWhenReady
     }
-    // Plays the clip of these times instead, then goes where [target] says given its length and the
-    // old one's, playing if it was
-    suspend fun widenTo(start: Long, end: Long, target: (length: Long, old: Long) -> Long) {
-        val old = player.duration
+    // Plays the clip of these times instead from [at] (ms into it), playing if it was. The player
+    // starts there, so it never shows the clip's start on the way
+    suspend fun widenTo(start: Long, end: Long, at: Long) {
         val wasPlaying = player.playWhenReady
         AppLog.i("FrigateClip", "${alert.id}: widened to $start–$end, " + window.let { "${(it?.first ?: start) - start} s before and ${end - (it?.second ?: end)} s after" })
         window?.let { (from, to) ->
@@ -1075,7 +1074,7 @@ private fun ClipPlayer(
         }
         window = start to end
         player.playWhenReady = false
-        player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, start, end)))
+        player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, start, end)), at)
         player.prepare()
         // Ready once its length is known
         withTimeoutOrNull(CLIP_WIDEN_TIMEOUT_MS) {
@@ -1086,7 +1085,7 @@ private fun ClipPlayer(
             widening = null
         }
         val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: return
-        player.seekTo(target(length, old).coerceIn(0L, length))
+        if (at > length) player.seekTo(length)
         player.playWhenReady = wasPlaying
     }
     // A press past the start, [step] back from [at]: as much of it as Frigate has before the clip, landing at its start
@@ -1117,7 +1116,7 @@ private fun ClipPlayer(
                 noneBefore = earliest > wanted + 0.5
                 // At the wider clip's start, whatever Frigate added: it starts on a keyframe, so the
                 // step's exact place can be a second or two in, which looks like a failed step
-                widenTo(maxOf(wanted, floor(earliest).toLong()), end) { _, _ -> 0L }
+                widenTo(maxOf(wanted, floor(earliest).toLong()), end, at = 0L)
             } finally {
                 extending = false
             }
@@ -1148,7 +1147,7 @@ private fun ClipPlayer(
                 }
                 noneAfter = latest < wanted - 0.5
                 // The same start: the same place
-                widenTo(start, minOf(wanted, ceil(latest).toLong())) { _, _ -> at }
+                widenTo(start, minOf(wanted, ceil(latest).toLong()), at)
             } finally {
                 extending = false
             }
@@ -1319,7 +1318,10 @@ private fun ClipSeekBar(player: Player, alert: FrigateAlert, head: Long?, noneBe
             delay(CLIP_PROGRESS_INTERVAL_MS)
         }
     }
-    val length = position.second.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+    // While a wider clip loads, its length isn't known yet: the old one's, so the head stays where it is
+    // instead of going to the start
+    var known by remember(alert.id) { mutableStateOf(0L) }
+    val length = position.second.takeIf { it != C.TIME_UNSET && it > 0 }?.also { known = it } ?: known
     // Asked now, not taken from the last poll: once a key is let go, the poll still had the place from
     // before the seek, and the head flashed back there before jumping to where it was let go
     val shown = head ?: player.currentPosition
@@ -1362,8 +1364,11 @@ private fun clipTime(ms: Long): String {
 @Composable
 private fun ClipProgress(player: Player, alert: FrigateAlert, modifier: Modifier = Modifier) {
     val progress by produceState(0f, player, alert.id) {
+        // While a wider clip loads, the old length, so the bar doesn't jump
+        var known: Long? = null
         while (true) {
-            value = clipProgress(player, alert)
+            player.duration.takeIf { it != C.TIME_UNSET && it > 0 }?.let { known = it }
+            value = clipProgress(player, alert, known)
             delay(CLIP_PROGRESS_INTERVAL_MS)
         }
     }
@@ -1376,9 +1381,9 @@ private fun ClipProgress(player: Player, alert: FrigateAlert, modifier: Modifier
  * 0 to 1. Until the player knows the clip's length, it's how long the alert lasted, up to now if
  * it's still going on.
  */
-private fun clipProgress(player: Player, alert: FrigateAlert): Float {
+private fun clipProgress(player: Player, alert: FrigateAlert, known: Long?): Float {
     if (player.playbackState == Player.STATE_ENDED) return 1f
-    val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }
+    val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: known
         ?: (((alert.endTime ?: (System.currentTimeMillis() / 1000.0)) - alert.startTime) * 1000).toLong()
     return if (length > 0) (player.currentPosition.toFloat() / length).coerceIn(0f, 1f) else 0f
 }
