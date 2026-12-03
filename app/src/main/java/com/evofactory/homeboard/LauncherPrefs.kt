@@ -135,6 +135,7 @@ class LauncherPrefs(context: Context) {
             sectionColumns = prefs.getBoolean("ha_section_columns", false),
             homeDashboard = prefs.getString("ha_home_dashboard", null),
             homeColumns = prefs.getBoolean("ha_home_columns", true),
+            leadView = prefs.getString("ha_lead_view", null),
         )
         set(value) = prefs.edit {
             if (value.dashboard == null) remove("ha_dashboard") else putString("ha_dashboard", value.dashboard)
@@ -142,6 +143,7 @@ class LauncherPrefs(context: Context) {
             putBoolean("ha_section_columns", value.sectionColumns)
             if (value.homeDashboard == null) remove("ha_home_dashboard") else putString("ha_home_dashboard", value.homeDashboard)
             putBoolean("ha_home_columns", value.homeColumns)
+            if (value.leadView == null) remove("ha_lead_view") else putString("ha_lead_view", value.leadView)
             // The bottom row's first version, which only hid the alerts row
             remove("ha_alerts_row")
         }

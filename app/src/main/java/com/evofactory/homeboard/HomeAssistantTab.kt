@@ -238,6 +238,11 @@ fun HaAssistantTab(
     leading: LeadingItem? = null,
     // Selects the cards, as a group: up from the tiles on the Home tab
     columnsFocus: FocusRequester? = null,
+    // The view put first (its key), before the others
+    leadView: String? = null,
+    // The view shown last, kept by the caller so the tab comes back to it, and where to keep the one chosen
+    shownView: String? = null,
+    onShowView: ((String) -> Unit)? = null,
 ) {
     val board = connection.dashboard(dashboard)
     val missing = connection.dashboardMissing(dashboard)
@@ -263,12 +268,15 @@ fun HaAssistantTab(
         return
     }
     val entities = connection.entities
-    var viewIndex by remember(board) { mutableIntStateOf(0) }
+    var viewKey by remember(board) { mutableStateOf<String?>(null) }
     // With something before the columns (the Home tab's camera), every view's cards follow each
     // other, without the views' names above them
-    val views = board?.views.orEmpty().let { all ->
-        if (leading != null && all.size > 1) listOf(DashboardView(all.first().title, all.flatMap { it.cards })) else all
+    val views = board?.viewsLedBy(leadView).orEmpty().let { all ->
+        if (leading != null && all.size > 1) listOf(DashboardView(all.first().key, all.first().title, null, all.flatMap { it.cards })) else all
     }
+    // The view chosen last, if it's still there; else the first
+    val shown = if (onShowView != null) shownView else viewKey
+    val viewIndex = views.indexOfFirst { it.key == shown }.coerceAtLeast(0)
     val viewTabs = remember(views.size) { List(views.size) { FocusRequester() } }
     val cards = if (board != null) views.getOrNull(viewIndex)?.cards.orEmpty() else sensorCards(entityIds, entities)
     val names = board?.names.orEmpty()
@@ -304,8 +312,9 @@ fun HaAssistantTab(
         if (views.size > 1) {
             SubTabRow(
                 titles = views.map { it.title },
+                icons = views.map { it.icon },
                 selected = viewIndex,
-                onSelect = { viewIndex = it },
+                onSelect = { index -> views[index].key.let { key -> onShowView?.invoke(key) ?: run { viewKey = key } } },
                 inset = inset,
                 // 16 in all to the cards, with the column's 8
                 below = 8.dp,

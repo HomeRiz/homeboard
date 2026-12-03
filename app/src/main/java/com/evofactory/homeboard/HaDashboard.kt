@@ -22,9 +22,19 @@ class HaDashboard(val views: List<DashboardView>, val names: Map<String, String>
             view.cards.flatMap { card -> card.ids.filterNot(::isGraphKey) + card.graphs.values.flatMap { graph -> graph.entities.map { it.id } } }
         }.distinct()
     val cardCount get() = views.sumOf { it.cards.size }
+
+    /**
+     * Its views with the one keyed [lead] first, the others in their order (the user's choice,
+     * 2026-12-02: the Assistant tab's dashboard can put one of its views forward)
+     */
+    fun viewsLedBy(lead: String?): List<DashboardView> {
+        val first = views.firstOrNull { it.key == lead } ?: return views
+        return listOf(first) + views.filter { it.key != lead }
+    }
 }
 
-class DashboardView(val title: String, val cards: List<SensorCard>)
+/** A view (page) of a dashboard: known by its [key], its url path in Home Assistant or else its place; shown by its [icon] where it has one, as Home Assistant does */
+class DashboardView(val key: String, val title: String, val icon: String?, val cards: List<SensorCard>)
 
 /**
  * A heading of a card or of a part of it: Home Assistant's heading card shows an [icon] before it,
@@ -46,6 +56,8 @@ data class HaDisplay(
     val sectionColumns: Boolean = false,
     val homeDashboard: String? = null,
     val homeColumns: Boolean = true,
+    // The view of the Assistant tab's dashboard shown first, before the others (its DashboardView.key); null for its first one
+    val leadView: String? = null,
 ) {
     /** The dashboards to read, each once */
     val dashboards get() = listOfNotNull(dashboard, homeDashboard).distinct()
@@ -90,7 +102,7 @@ fun parseDashboard(config: JSONObject?): HaDashboard? {
             cards.close()
         }
         val title = view.string("title") ?: view.string("path") ?: "View ${index + 1}"
-        DashboardView(title, cards.cards).takeIf { it.cards.isNotEmpty() }
+        DashboardView(view.string("path") ?: "$index", title, view.string("icon"), cards.cards).takeIf { it.cards.isNotEmpty() }
     }
     return HaDashboard(views, names, skipped.toList())
 }

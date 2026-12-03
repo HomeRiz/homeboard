@@ -30,6 +30,8 @@ fun SubTabRow(
     inset: Dp,
     below: Dp = 4.dp,
     itemModifier: (Int) -> Modifier = { Modifier },
+    // Shown in place of a title where given, as Home Assistant shows a view with an icon
+    icons: List<String?> = emptyList(),
     // After the names, e.g. the Clips tab's camera filter
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -44,7 +46,7 @@ fun SubTabRow(
             .height(SubTabRowHeight),
     ) {
         titles.forEachIndexed { index, title ->
-            TabButton(title, selected = index == selected, onSelect = { onSelect(index) }, secondary = true, modifier = itemModifier(index))
+            TabButton(title, selected = index == selected, onSelect = { onSelect(index) }, secondary = true, modifier = itemModifier(index), icon = icons.getOrNull(index))
         }
         if (trailing != null) {
             if (titles.isNotEmpty()) Spacer(Modifier.width(12.dp))

@@ -7,7 +7,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -52,7 +55,7 @@ import kotlinx.coroutines.launch
  * choosing sensors and actions, and their order, then the name this TV has in Home Assistant
  */
 private enum class HaTab(val label: String) {
-    Home("Home Tab"), Dashboard("HA Tab"), Sensors("Sensors"), Actions("Actions"), Order("Order"), Device("Device")
+    Home("Home Tab"), Dashboard("Assistant Tab"), Sensors("Sensors"), Actions("Actions"), Order("Order"), Device("Device")
 }
 
 /**
@@ -60,7 +63,7 @@ private enum class HaTab(val label: String) {
  * a long-lived token), then, once connected, three tabs: the sensors and weather to show, the
  * scenes, scripts and buttons, and the order of everything on the Assistant tab (see [sensorCards]). All of
  * it shows there; the actions also chosen for the top bar, at most [MAX_HA_ACTIONS], are its
- * buttons too, in the same order. The first tab, "HA Tab", can have the Assistant tab show one of Home
+ * buttons too, in the same order. The first tab, "Assistant Tab", can have the Assistant tab show one of Home
  * Assistant's dashboards instead (see [parseDashboard]). Once set up, it opens on the second step, connecting with the
  * saved login; if that fails, it goes back to logging in. The password isn't kept: logging in gives
  * the TV a refresh token, which shows in the Home Assistant profile and is ended when it's
@@ -119,6 +122,8 @@ fun HomeAssistantDialog(
     // The same for the Home tab's panel, next to the camera
     var homeDashboard by remember { mutableStateOf(initialDisplay.homeDashboard) }
     var homeColumns by remember { mutableStateOf(initialDisplay.homeColumns) }
+    // The view of the Assistant tab's dashboard shown first, null for its first one
+    var leadView by remember { mutableStateOf(initialDisplay.leadView) }
     var boards by remember { mutableStateOf<List<Pair<HaDashboardInfo, HaDashboard?>>>(emptyList()) }
     // The connected Home Assistant and what can be picked on it; set = second step, choosing
     var connected by remember { mutableStateOf<HaServer?>(null) }
@@ -411,7 +416,7 @@ fun HomeAssistantDialog(
                 val ids = entities.map { it.id }.toSet()
                 val chosen = selected.filter { it in ids }
                 onSave(server, if (server.refreshToken.isEmpty()) "" else loginUsername, chosen, topBar.filter { it in chosen },
-                    HaDisplay(dashboard, bottomRow, sectionColumns, homeDashboard, homeColumns),
+                    HaDisplay(dashboard, bottomRow, sectionColumns, homeDashboard, homeColumns, leadView),
                     deviceName.trim(),
                 )
                 unsavedLogin = null
@@ -424,7 +429,11 @@ fun HomeAssistantDialog(
                 HaTab.Sensors -> sensorFocus.currentOrNull(keysOf(sensorSections)) ?: sensorSearch
                 HaTab.Actions -> actionFocus.currentOrNull(keysOf(actionSections)) ?: actionSearch
                 HaTab.Order -> orderFocus.currentOrNull(orderRows.filter { it.focusable }.map { it.key })
-                HaTab.Dashboard -> dashboardFocus.currentOrNull(listOf(MY_SELECTION) + boards.map { it.first.key } + BOTTOM_ROW + SECTION_COLUMNS)
+                HaTab.Dashboard -> dashboardFocus.currentOrNull(
+                    listOf(MY_SELECTION) + boards.flatMap { (info, board) ->
+                        listOf(info.key) + if (info.key == dashboard) board?.views.orEmpty().map { VIEW_ROW + it.key } else emptyList()
+                    } + BOTTOM_ROW + SECTION_COLUMNS,
+                )
                 HaTab.Home -> homeFocus.currentOrNull(listOf(MY_SELECTION) + boards.map { it.first.key } + SECTION_COLUMNS)
                 HaTab.Device -> deviceFocus.currentOrNull(listOf(DEVICE_NAME))
             }
@@ -489,8 +498,13 @@ fun HomeAssistantDialog(
             HaTab.Dashboard -> DashboardChoice(
                 boards = boards,
                 chosen = dashboard,
-                onChoose = { dashboard = it },
+                onChoose = { key ->
+                    if (key != dashboard) leadView = null
+                    dashboard = key
+                },
                 selectionDetail = "The sensors and actions chosen in the other tabs, in the Order tab's order, by room",
+                leadView = leadView,
+                onLeadViewChange = { leadView = it },
                 bottomRow = bottomRow,
                 onBottomRowChange = { bottomRow = it },
                 sectionColumns = sectionColumns,
@@ -725,7 +739,7 @@ private fun DeviceName(
 private const val MY_SELECTION = "my selection"
 
 /**
- * The Home Tab and HA Tab tabs: the selection made in the other tabs (as [selectionDetail] says),
+ * The Home Tab and Assistant Tab tabs: the selection made in the other tabs (as [selectionDetail] says),
  * or one of Home Assistant's [boards], each with what it can show. OK [onChoose]s one, by its key
  * (null for the selection). Those with nothing that can be shown aren't offered, unless chosen
  * already. Below them, switches for the [bottomRow] (alerts, apps, Continue Watching) below the
@@ -742,8 +756,29 @@ private fun DashboardChoice(
     sectionColumns: Boolean,
     onSectionColumnsChange: (Boolean) -> Unit,
     rowModifier: (key: String) -> Modifier,
+    // With it, the chosen dashboard's views are listed under it, to choose the one shown first: its first until another is chosen
+    leadView: String? = null,
+    onLeadViewChange: ((String?) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
+    val shown = boards.filter { (info, board) -> (board != null && board.views.isNotEmpty()) || info.key == chosen }
+    // Another dashboard chosen: the list changes above it (the views of the one before go), so it
+    // and its views are brought into view, as little as needed. Going back to the selection doesn't scroll.
+    var lastChosen by remember { mutableStateOf(chosen) }
+    LaunchedEffect(chosen) {
+        val before = lastChosen
+        lastChosen = chosen
+        if (chosen == null || chosen == before) return@LaunchedEffect
+        val place = shown.indexOfFirst { it.first.key == chosen }
+        if (place < 0) return@LaunchedEffect
+        // After "My selection"; its views after it, under "Shown first"
+        val row = 1 + place
+        val viewCount = shown[place].second?.views?.size ?: 0
+        val last = if (onLeadViewChange != null && viewCount > 1) row + 1 + viewCount else row
+        // Once the list has its new rows
+        withFrameNanos { }
+        listState.reveal(row, last)
+    }
     LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).padding(top = 4.dp).scrollIndicators(listState)) {
         item(key = MY_SELECTION) {
             ChoiceRow(
@@ -753,18 +788,40 @@ private fun DashboardChoice(
                 modifier = rowModifier(MY_SELECTION),
             ) { onChoose(null) }
         }
-        val shown = boards.filter { (info, board) -> (board != null && board.views.isNotEmpty()) || info.key == chosen }
-        items(shown, key = { it.first.key }) { (info, board) ->
-            val detail = when {
-                board == null -> "Built by Home Assistant itself, with nothing to read: your selection shows instead"
-                board.views.isEmpty() -> "Nothing it shows can be shown here"
-                else -> listOfNotNull(
-                    if (board.views.size == 1) null else "${board.views.size} views",
-                    "${board.cardCount} cards",
-                    board.skipped.takeIf { it.isNotEmpty() }?.let { "not shown: ${it.joinToString(", ")}" },
-                ).joinToString(" · ")
+        shown.forEach { (info, board) ->
+            item(key = info.key) {
+                val detail = when {
+                    board == null -> "Built by Home Assistant itself, with nothing to read: your selection shows instead"
+                    board.views.isEmpty() -> "Nothing it shows can be shown here"
+                    else -> listOfNotNull(
+                        if (board.views.size == 1) null else "${board.views.size} views",
+                        "${board.cardCount} cards",
+                        board.skipped.takeIf { it.isNotEmpty() }?.let { "not shown: ${it.joinToString(", ")}" },
+                    ).joinToString(" · ")
+                }
+                // The chosen dashboard again goes back to the selection
+                ChoiceRow(info.title, detail, checked = chosen == info.key, modifier = rowModifier(info.key)) {
+                    onChoose(if (chosen == info.key) null else info.key)
+                }
             }
-            ChoiceRow(info.title, detail, checked = chosen == info.key, modifier = rowModifier(info.key)) { onChoose(info.key) }
+            // The chosen dashboard's views, right under it
+            val views = board?.views.orEmpty()
+            if (info.key == chosen && onLeadViewChange != null && views.size > 1) {
+                val first = views.firstOrNull { it.key == leadView }?.key ?: views.first().key
+                item(key = "shown first") {
+                    Text(
+                        "Shown first",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 36.dp, top = 4.dp, bottom = 2.dp),
+                    )
+                }
+                items(views, key = { VIEW_ROW + it.key }) { view ->
+                    ViewChoiceRow(view, checked = view.key == first, modifier = rowModifier(VIEW_ROW + view.key).padding(start = 24.dp)) {
+                        onLeadViewChange(if (view.key == views.first().key) null else view.key)
+                    }
+                }
+            }
         }
         if (bottomRow != null) {
             item(key = BOTTOM_ROW) {
@@ -789,8 +846,60 @@ private fun DashboardChoice(
     }
 }
 
+/**
+ * Scrolls as little as needed to show the items [first] to [last]: [first] at the top when they
+ * don't all fit
+ */
+private suspend fun LazyListState.reveal(first: Int, last: Int) {
+    val info = layoutInfo
+    val items = info.visibleItemsInfo
+    if (items.isEmpty()) return
+    val end = info.viewportEndOffset
+    val lastItem = items.firstOrNull { it.index == last }
+    when {
+        lastItem != null -> if (lastItem.offset + lastItem.size > end) animateScrollBy((lastItem.offset + lastItem.size - end).toFloat())
+        // Below what shows: at the bottom
+        last > items.last().index -> {
+            scrollToItem(last)
+            val size = layoutInfo.visibleItemsInfo.firstOrNull { it.index == last }?.size ?: 0
+            scrollBy(-(layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset - size).toFloat())
+        }
+    }
+    val firstItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }
+    if (firstItem == null || firstItem.offset < layoutInfo.viewportStartOffset) animateScrollToItem(first)
+}
+
 // The rows of the switches, after the dashboards
 private const val BOTTOM_ROW = "bottom_row"
+// Before a view's key: its row under the chosen dashboard
+private const val VIEW_ROW = "view:"
+
+/** A view of the chosen dashboard, with its icon, and a check mark when it's the one shown first */
+@Composable
+private fun ViewChoiceRow(view: DashboardView, checked: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+            focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+        modifier = Modifier.fillMaxWidth().then(modifier),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MdiIcon(view.icon ?: "mdi:view-dashboard-outline", size = 20.dp, color = LocalContentColor.current.copy(alpha = 0.7f))
+            Text(view.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(if (checked) "✓" else "", style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
 private const val SECTION_COLUMNS = "section_columns"
 
 /** A row to choose, with a line saying more under its title, and a check mark when [checked], or a [switch] on when it is */

@@ -22,6 +22,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -136,6 +138,8 @@ fun TabButton(
     secondary: Boolean = false,
     // Unread items, in a red badge after the name, unless 0
     badge: Int = 0,
+    // Shown in place of the label, which stays its description for accessibility
+    icon: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -168,18 +172,20 @@ fun TabButton(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            val underlined = Modifier.drawBehind {
+                val thickness = TabUnderline.toPx()
+                drawRoundRect(
+                    lineColor,
+                    topLeft = Offset(0f, size.height + TabUnderlineGap.toPx()),
+                    size = Size(size.width, thickness),
+                    cornerRadius = CornerRadius(thickness / 2),
+                )
+            }
+            if (icon != null) MdiIcon(icon, underlined.semantics { contentDescription = label }, size = 22.dp, color = LocalContentColor.current)
+            else Text(
                 label,
                 style = MaterialTheme.typography.titleMedium.let { if (secondary) it.copy(fontWeight = FontWeight.Normal) else it },
-                modifier = Modifier.drawBehind {
-                    val thickness = TabUnderline.toPx()
-                    drawRoundRect(
-                        lineColor,
-                        topLeft = Offset(0f, size.height + TabUnderlineGap.toPx()),
-                        size = Size(size.width, thickness),
-                        cornerRadius = CornerRadius(thickness / 2),
-                    )
-                },
+                modifier = underlined,
             )
             if (badge > 0) CountBadge(badge)
         }

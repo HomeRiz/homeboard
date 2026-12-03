@@ -92,6 +92,8 @@ class MainActivity : ComponentActivity() {
     private var haTopBar by mutableStateOf(emptyList<String>())
     // The Home Assistant dashboard the Assistant tab shows instead, if any
     private var haDisplay by mutableStateOf(HaDisplay())
+    // The view the Assistant tab showed last (its DashboardView.key), to come back to it; null for the lead view. Not saved.
+    private var haViewShown by mutableStateOf<String?>(null)
     private var frigate by mutableStateOf(FrigateServer())
     private var frigateOpen by mutableStateOf(false)
     // The changed certificate whose dialog was closed: it doesn't open again for that one
@@ -430,6 +432,9 @@ class MainActivity : ComponentActivity() {
                                 tabFocus = assistantTabFocus,
                                 onSetUp = { haDialogOpen = true },
                                 sectionColumns = haDisplay.sectionColumns,
+                                leadView = haDisplay.leadView,
+                                shownView = haViewShown,
+                                onShowView = { haViewShown = it },
                                 toScreenEdge = !bottomShown,
                                 modifier = Modifier.weight(1f).fillMaxWidth().padding(top = EdgePadding).onFocusChanged { middleSelected = it.hasFocus },
                             )
@@ -690,6 +695,8 @@ class MainActivity : ComponentActivity() {
                                 prefs.haRefreshToken = server.refreshToken
                                 prefs.haUsername = username
                                 saveHaChoice(entities, topBar)
+                                // A new dashboard or first view: the Assistant tab opens on that view again
+                                if (display.dashboard != haDisplay.dashboard || display.leadView != haDisplay.leadView) haViewShown = null
                                 haDisplay = display
                                 prefs.haDisplay = display
                                 haDeviceNameChosen = deviceName
