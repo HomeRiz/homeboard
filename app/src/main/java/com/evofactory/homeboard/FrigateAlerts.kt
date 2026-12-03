@@ -104,8 +104,12 @@ import androidx.tv.material3.Button
 import androidx.tv.material3.Card
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import androidx.compose.ui.text.font.FontWeight
+import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Surface
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -503,21 +507,34 @@ private fun emptyText(kind: FrigateKind, camera: String?): String {
 }
 
 /**
- * At the right of the Clips tab's list names: every camera's clips, or one camera's, chosen in a menu
- * that OK opens. Brighter while it narrows the lists, so it's seen.
+ * After the Clips tab's list names, a dimmed button: every camera's clips, or one camera's, chosen in
+ * a menu that OK opens. Brighter while it narrows the lists, so it's seen.
  */
 @Composable
 private fun CameraFilter(feed: FrigateFeed, modifier: Modifier) {
     var menu by remember { mutableStateOf(false) }
     val choices = feed.cameraChoices
     Box {
-        TabButton(
-            (feed.camera?.let { frigateCameraName(it) } ?: "All cameras") + " ▾",
-            selected = feed.camera != null,
-            onSelect = { menu = true },
-            secondary = true,
-            modifier = modifier,
-        )
+        val colors = MaterialTheme.colorScheme
+        Surface(
+            onClick = { menu = true },
+            modifier = modifier.fillMaxHeight(),
+            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+            colors = ClickableSurfaceDefaults.colors(
+                containerColor = RaisedSurface,
+                contentColor = if (feed.camera != null) colors.onSurface else FaintText,
+                focusedContainerColor = colors.onSurface,
+                focusedContentColor = colors.inverseOnSurface,
+            ),
+        ) {
+            Box(Modifier.fillMaxHeight().padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    (feed.camera?.let { frigateCameraName(it) } ?: "All cameras") + " ▾",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Normal),
+                )
+            }
+        }
         if (menu) {
             val all = listOf<String?>(null) + choices
             ContextMenu(
@@ -533,6 +550,11 @@ private fun CameraFilter(feed: FrigateFeed, modifier: Modifier) {
         }
     }
 }
+
+private val DayTitleHeight = 24.dp
+
+// Between a day's title and its tiles
+private val DayTilesGap = 4.dp
 
 /** A titled run of clips in a list's order: a day's alerts or detections, or a case's saved clips */
 private class ClipSection(val key: String, val title: String?, val clips: List<FrigateAlert>)
@@ -601,11 +623,18 @@ private fun SectionRows(feed: FrigateFeed, kind: FrigateKind, sections: List<Cli
         feed.returnTo = null
     }
     BoxWithConstraints(modifier) {
-        // As tall as the two-row grid's tiles, with the title above
-        val tileHeight = (maxHeight - EdgePadding) / 2 - 28.dp
+        // Two rows fit exactly, with the gap between them: each its title, then its tiles, close
+        // under the title, with room for the selected one to grow below
+        val tileHeight = (maxHeight - PanelItemSpacing) / 2 - DayTitleHeight - DayTilesGap - TileGrowRoom
         androidx.compose.foundation.lazy.LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().focusRestorer(),
+            // Rows cut off show into half of the margin above and below, fading out, as the cards do
+            modifier = Modifier
+                .extendVertically(CardPeek, CardPeek)
+                .fillMaxSize()
+                .fadingEdges(up = { listState.canScrollBackward }, down = { listState.canScrollForward })
+                .focusRestorer(),
+            contentPadding = PaddingValues(vertical = CardPeek),
             verticalArrangement = Arrangement.spacedBy(PanelItemSpacing),
         ) {
             sections.forEach { section ->
@@ -621,14 +650,15 @@ private fun SectionRows(feed: FrigateFeed, kind: FrigateKind, sections: List<Cli
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
-                                modifier = Modifier.padding(start = EdgePadding, bottom = 4.dp).height(24.dp),
+                                modifier = Modifier.padding(start = EdgePadding).height(DayTitleHeight),
                             )
                         }
                         LazyRow(
                             state = rowStates.getOrPut(section.key) { LazyListState() },
-                            modifier = Modifier.fillMaxWidth().height(tileHeight + TileGrowRoom * 2).focusRestorer(),
-                            contentPadding = PaddingValues(horizontal = EdgePadding, vertical = TileGrowRoom),
-                            horizontalArrangement = Arrangement.spacedBy(TileSpacing),
+                            // A row clips only sideways, so the selected tile, 10% larger, grows over the gap above
+                            modifier = Modifier.fillMaxWidth().height(DayTilesGap + tileHeight + TileGrowRoom).focusRestorer(),
+                            contentPadding = PaddingValues(start = EdgePadding, end = EdgePadding, top = DayTilesGap, bottom = TileGrowRoom),
+                            horizontalArrangement = Arrangement.spacedBy(TileSpacing / 2),
                         ) {
                             itemsIndexed(section.clips, key = { _, clip -> clip.id }) { _, clip ->
                                 if (clip.id in nearEnd) LaunchedEffect(clip.id) { feed.loadMore(kind) }
@@ -943,6 +973,9 @@ private fun ClipPlayer(
     var noneAfter by remember { mutableStateOf(false) }
     // Asking Frigate for a wider clip, until it plays
     var extending by remember { mutableStateOf(false) }
+    // "Adding 8 seconds to the beginning": while the wider clip comes, and 1.5 s after it plays
+    var widening by remember { mutableStateOf<String?>(null) }
+    var wideningShown by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     val frame = remember { AspectRatioFrameLayout(context).apply { resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT } }
@@ -1034,6 +1067,12 @@ private fun ClipPlayer(
         val old = player.duration
         val wasPlaying = player.playWhenReady
         AppLog.i("FrigateClip", "${alert.id}: widened to $start–$end, " + window.let { "${(it?.first ?: start) - start} s before and ${end - (it?.second ?: end)} s after" })
+        window?.let { (from, to) ->
+            val before = from - start
+            val added = if (before > 0) before else end - to
+            wideningShown?.cancel()
+            widening = "Adding $added second${if (added == 1L) "" else "s"} to the ${if (before > 0) "beginning" else "end"}"
+        }
         window = start to end
         player.playWhenReady = false
         player.setMediaItem(MediaItem.fromUri(client.clipUrl(alert, start, end)))
@@ -1041,6 +1080,10 @@ private fun ClipPlayer(
         // Ready once its length is known
         withTimeoutOrNull(CLIP_WIDEN_TIMEOUT_MS) {
             while (player.playerError == null && (player.playbackState != Player.STATE_READY || player.duration == C.TIME_UNSET)) delay(20)
+        }
+        wideningShown = scope.launch {
+            delay(1_500)
+            widening = null
         }
         val length = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: return
         player.seekTo(target(length, old).coerceIn(0L, length))
@@ -1212,7 +1255,9 @@ private fun ClipPlayer(
                 Modifier.align(Alignment.TopStart).padding(EdgePadding),
             )
             status?.let { ClipLabel(it) }
-            if (status == null && (!showingVideo || extending)) ClipStarting()
+            // What a press past an end is adding, instead of "Buffering…"
+            if (status == null) widening?.let { ClipLabel(it) }
+            if (status == null && widening == null && (!showingVideo || extending)) ClipStarting()
             if (status == null && showingVideo && !playing && !ended) {
                 MdiIcon("mdi:play", size = 72.dp, color = Color.White)
             }

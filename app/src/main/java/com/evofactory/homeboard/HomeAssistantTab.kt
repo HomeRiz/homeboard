@@ -186,12 +186,12 @@ fun moveSensor(ids: List<String>, entities: Map<String, HaEntity>, id: String, b
 }
 
 // The cards show this far into the margins above and below them, half of each, where they fade out
-private val CardPeek = EdgePadding / 2
+internal val CardPeek = EdgePadding / 2
 
 // The fade where cards are cut off: at the top only in the margin, so the cards show whole down to
 // their usual edge; at the bottom the peek and as much again over the cards
-private val CardFadeTop = CardPeek
-private val CardFadeBottom = CardPeek * 2
+internal val CardFadeTop = CardPeek
+internal val CardFadeBottom = CardPeek * 2
 
 /**
  * Where the cards show: [scroll]'s viewport, [height] pixels tall, with fades [fadeTop] and
@@ -618,7 +618,7 @@ private fun Modifier.extendHorizontally(by: Dp) = layout { measurable, constrain
 }
 
 /** Measured [top] and [bottom] taller than given, over what's above and below it, without moving what's around */
-private fun Modifier.extendVertically(top: Dp, bottom: Dp) = layout { measurable, constraints ->
+internal fun Modifier.extendVertically(top: Dp, bottom: Dp) = layout { measurable, constraints ->
     val above = top.roundToPx()
     val extra = above + bottom.roundToPx()
     val placeable = measurable.measure(constraints.copy(minHeight = constraints.minHeight + extra, maxHeight = constraints.maxHeight + extra))
@@ -633,11 +633,15 @@ private fun Modifier.extendVertically(top: Dp, bottom: Dp) = layout { measurable
 private class CardsBottom(val peek: Dp, val end: Dp, val fade: Boolean, val clearance: Dp)
 
 /** Fades out at the top, and at the [bottom] if asked, where [scroll] has more: to transparent, so what's behind shows */
-private fun Modifier.fadingEdges(scroll: ScrollState, bottom: Boolean = true) = this
+private fun Modifier.fadingEdges(scroll: ScrollState, bottom: Boolean = true) =
+    fadingEdges(up = { scroll.value > 0 }, down = { bottom && scroll.value < scroll.maxValue })
+
+/** Fades out to transparent at the top while [up] and at the bottom while [down], as the cards do */
+internal fun Modifier.fadingEdges(up: () -> Boolean, down: () -> Boolean) = this
     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .drawWithContent {
         drawContent()
-        if (scroll.value > 0) {
+        if (up()) {
             val fade = CardFadeTop.toPx()
             drawRect(
                 Brush.verticalGradient(listOf(Color.Transparent, Color.Black), startY = 0f, endY = fade),
@@ -645,7 +649,7 @@ private fun Modifier.fadingEdges(scroll: ScrollState, bottom: Boolean = true) = 
                 blendMode = BlendMode.DstIn,
             )
         }
-        if (bottom && scroll.value < scroll.maxValue) {
+        if (down()) {
             val fade = CardFadeBottom.toPx()
             drawRect(
                 Brush.verticalGradient(listOf(Color.Black, Color.Transparent), startY = size.height - fade, endY = size.height),
