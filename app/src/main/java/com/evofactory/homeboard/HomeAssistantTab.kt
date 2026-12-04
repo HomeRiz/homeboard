@@ -32,6 +32,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.zIndex
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -854,12 +858,18 @@ private fun AssistantCard(
             // Scrolls inside the card, fading out at its edges; its buttons come into view as they're selected
             CompositionLocalProvider(LocalBringIntoViewSpec provides MinimalScroll, LocalSidewaysFocus provides sideways) {
                 Column(
-                    Modifier.fadingEdges(inner).verticalScroll(inner).padding(vertical = if (split) 0.dp else CardVertical),
+                    Modifier
+                        .then(if (split) Modifier else Modifier.widenBy(CardSidePadding))
+                        .fadingEdges(inner)
+                        .verticalScroll(inner)
+                        .padding(horizontal = if (split) 0.dp else CardSidePadding, vertical = if (split) 0.dp else CardVertical),
                     verticalArrangement = Arrangement.spacedBy(CardItemGap),
                 ) {
                     content(entered, firstButton) { focusedButton = it }
                 }
             }
+                // As wide as the card, its padding inside the scrolling, so a selected row's highlight
+                // reaching into the padding isn't cut off square
         }
     }
 }
@@ -995,11 +1005,11 @@ private fun CardPart(
             continue
         }
         if (isHaClimate(id) && tap == null) {
-            ClimateReading(connection, id, name, card.presets[position], entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
+            ClimateReading(connection, id, name, card.presets[position], entered, raised, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
             continue
         }
         if (isHaCover(id) && tap == null) {
-            CoverReading(connection, id, name, entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
+            CoverReading(connection, id, name, entered, raised, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
             continue
         }
         val modifier = Modifier
@@ -1155,6 +1165,7 @@ private fun ClimateReading(
     val entity = connection.entities[id]
     val presets = climatePresets(presetModes(entity), configured)
     val current = entity?.attributes?.optString("preset_mode")?.ifEmpty { null }
+    raised: Boolean,
     Column(Modifier.padding(bottom = if (presets.isEmpty()) 0.dp else CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardUnderGap)) {
         // With presets under it, the row keeps only its space above the text
         SensorReading(id, entity, name, modifier = if (presets.isEmpty()) Modifier.heightIn(min = CardRow) else Modifier.padding(top = CardRowInset))
@@ -1177,6 +1188,7 @@ private fun ClimateReading(
 
 /** A button in a [ButtonStrip]: lit in [fill], with [onFill] on it; a button not [enabled] is dimmed and OK does nothing */
 private class StripButton(
+            raised = raised,
     val icon: String,
     val label: String,
     val lit: Boolean = false,
@@ -1206,6 +1218,8 @@ private fun ButtonStrip(
     val requesters = remember(buttons.size) { buttons.map { FocusRequester() } }
     var focusedIndex by remember { mutableIntStateOf(-1) }
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    // On a raised card (gone into), whose background is RaisedSurface: the card's usual grey, darker
+    raised: Boolean,
         buttons.forEachIndexed { index, button ->
             val on = button.lit
             val active = ready && button.enabled
@@ -1234,7 +1248,8 @@ private fun ButtonStrip(
                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
                 border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, colors.onSurface))),
                 colors = ClickableSurfaceDefaults.colors(
-                    containerColor = if (on) button.fill else RaisedSurface,
+                    // A step away from the card's grey either way: lighter on a card, darker on a raised one
+                    containerColor = if (on) button.fill else if (raised) colors.surfaceVariant else RaisedSurface,
                     contentColor = when {
                         on -> button.onFill
                         active -> colors.onSurface
@@ -1278,6 +1293,7 @@ private fun CoverReading(
     val moves = coverMoves(entity)
     val state = entity?.state
     val attributes = entity?.attributes
+    raised: Boolean,
     val position = attributes?.takeIf { it.has("current_position") }?.optInt("current_position")
     val assumed = attributes?.optBoolean("assumed_state") == true
     val fullyOpen = if (position != null) position >= 100 else state == "open"
@@ -1312,6 +1328,7 @@ private fun CoverReading(
 
 /**
  * A light, switch, fan or input boolean: a sensor row with a switch at its end, showing whether
+            raised = raised,
  * it's on. Selected once in its card, OK switches it; greyed out until connected.
  */
 @Composable
@@ -1325,13 +1342,15 @@ private fun ToggleRow(connection: HaConnection, id: String, name: String?, modif
     Surface(
         onClick = { connection.toggle(id, scope, context) },
         // As wide as the card's padding allows, so its icon and text line up with the sensors' above and below
-        modifier = modifier.widenBy(ToggleRowInset),
+        modifier = modifier.onFocusChanged { focused = it.isFocused }.widenBy(ToggleRowInset).rowHighlight(focused, colors.onSurface),
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = Color.Transparent,
             contentColor = if (ready) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.5f),
-            focusedContainerColor = colors.onSurface,
+    var focused by remember { mutableStateOf(false) }
+            // Drawn larger by rowHighlight
+            focusedContainerColor = Color.Transparent,
             focusedContentColor = colors.inverseOnSurface,
         ),
     ) {
@@ -1378,13 +1397,15 @@ private fun SelectRow(connection: HaConnection, id: String, name: String?, modif
     }
     Surface(
         onClick = { if (options.isNotEmpty()) menuOpen = true },
-        modifier = modifier.focusRequester(row).widenBy(ToggleRowInset),
+        modifier = modifier.focusRequester(row).onFocusChanged { focused = it.isFocused }.widenBy(ToggleRowInset).rowHighlight(focused, colors.onSurface),
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = Color.Transparent,
             contentColor = if (ready) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.5f),
-            focusedContainerColor = colors.onSurface,
+            // Drawn larger by rowHighlight
+            focusedContainerColor = Color.Transparent,
+    var focused by remember { mutableStateOf(false) }
             focusedContentColor = colors.inverseOnSurface,
         ),
     ) {
@@ -1441,6 +1462,24 @@ private fun Modifier.widenBy(by: Dp) = layout { measurable, constraints ->
     )
     layout(constraints.maxWidth, placeable.height) { placeable.place(-extra, 0) }
 }
+
+/**
+ * A selected switch or select row's highlight: a rounded [color] fill a little larger than the row,
+ * into the card's padding at the sides and over the rows above and below, drawn over them
+ */
+private fun Modifier.rowHighlight(focused: Boolean, color: Color) = this
+    .zIndex(if (focused) 1f else 0f)
+    .drawBehind {
+        if (!focused) return@drawBehind
+        val dx = RowHighlightOut.x.toPx()
+        val dy = RowHighlightOut.y.toPx()
+        drawRoundRect(color, topLeft = Offset(-dx, -dy), size = Size(size.width + 2 * dx, size.height + 2 * dy), cornerRadius = CornerRadius(10.dp.toPx()))
+    }
+
+// How far a selected row's highlight reaches past the row: half of the card's side padding in all,
+// as touching the card's edge looks wrong (the row reaches ToggleRowInset into it already), and a
+// little over its neighbours
+private val RowHighlightOut = DpOffset((CardSidePadding / 2 - ToggleRowInset).coerceAtLeast(0.dp), 3.dp)
 
 /**
  * A small switch: filled in [color] with a [knob] on the right when [on], an outline with the knob
