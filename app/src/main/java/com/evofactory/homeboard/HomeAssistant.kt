@@ -234,6 +234,10 @@ class HaEntity(
             return "%.1f–%.1f°".format(java.util.Locale.ROOT, low, high)
         }
 
+    /** A cover's position, 0 closed to 100 fully open, when it reports one */
+    val coverPosition: Int?
+        get() = attributes.takeIf { it.has("current_position") }?.optDouble("current_position")?.takeUnless { it.isNaN() }?.roundToInt()
+
     /** The reading as shown, e.g. "12.4 °C" or "Open"; a dash while the sensor has no value */
     val reading: String
         get() = when {
@@ -248,6 +252,8 @@ class HaEntity(
             // From dashboards: lights, switches, covers… show their state in words
             // Its mode, then the temperature it's set to (a range in heat/cool), e.g. "Heat → 21.0°"
             domain == "climate" -> listOfNotNull(state.words(), climateTarget).joinToString(CLIMATE_ARROW)
+            // How far it's open, e.g. "45% open", following it as it moves; "Closed" at 0
+            domain == "cover" && coverPosition != null -> if (coverPosition == 0) "Closed" else "$coverPosition% open"
             domain in PersonDomains -> when (state) {
                 "home" -> "Home"
                 "not_home" -> "Away"
