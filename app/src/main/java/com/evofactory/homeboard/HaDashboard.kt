@@ -19,7 +19,7 @@ class HaDashboard(val views: List<DashboardView>, val names: Map<String, String>
     /** Every entity on it, to follow */
     val entityIds
         get() = views.flatMap { view ->
-            view.cards.flatMap { card -> card.ids.filterNot(::isGraphKey) + card.graphs.values.flatMap { graph -> graph.entities.map { it.id } } }
+            view.cards.flatMap { card -> card.ids.filterNot { isGraphKey(it) || isTapKey(it) } + card.graphs.values.flatMap { graph -> graph.entities.map { it.id } } }
         }.distinct()
     val cardCount get() = views.sumOf { it.cards.size }
 
@@ -117,6 +117,7 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
     private val trends = mutableMapOf<Int, HaTrend>()
     private val presets = mutableMapOf<Int, List<String>>()
     private val labels = mutableMapOf<Int, String>()
+    private val taps = mutableMapOf<Int, HaTap>()
     private val splits = mutableMapOf<Int, CardTitle>()
 
     /**
@@ -133,12 +134,29 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
         return ids.size - 1
     }
 
+    /**
+     * An entity, in its place, with what OK on it runs, if the dashboard gives it an action; without
+     * an entity, only that action, as a button named [name]. Null if it's neither.
+     */
+    fun add(id: String?, name: String?, tapAction: JSONObject?, icon: String?): Int? {
+        val tap = parseTap(tapAction, id, icon)
+        add(id, name)?.let { place ->
+            if (tap != null) taps[place] = tap
+            return place
+        }
+        if (tap == null) return null
+        ids += "tap:${ids.size}"
+        taps[ids.size - 1] = tap
+        if (name != null) labels[ids.size - 1] = name
+        return ids.size - 1
+    }
+
     /** Ends the card being built, if it has anything; a heading with nothing after it is dropped */
     fun close() {
         if (ids.isNotEmpty()) {
             cards += SensorCard(
                 "$prefix-${cards.size}", title?.text.orEmpty(), ids.toList(), subtitles.filterKeys { it < ids.size }, gauges.toMap(), graphs.toMap(),
-                titleIcon = title?.icon, titleSmall = title?.small == true, trends = trends.toMap(), presets = presets.toMap(), labels = labels.toMap(),
+                titleIcon = title?.icon, titleSmall = title?.small == true, trends = trends.toMap(), presets = presets.toMap(), labels = labels.toMap(), taps = taps.toMap(),
                 splits = splits.filterKeys { it < ids.size },
             )
         }
@@ -150,6 +168,7 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
         trends.clear()
         presets.clear()
         labels.clear()
+        taps.clear()
         splits.clear()
     }
 
@@ -186,7 +205,8 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
             in ListCards -> {
                 heading(card.string("title"))
                 card.optJSONArray("entities")?.items()?.forEach { row ->
-                    add(entityOf(row), (row as? JSONObject)?.string("name"))
+                    val fields = row as? JSONObject
+                    add(entityOf(row), fields?.string("name"), fields?.optJSONObject("tap_action"), fields?.string("icon"))
                 }
             }
             "gauge" -> {
@@ -203,7 +223,7 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
             }
             "tile" -> {
                 val id = card.string("entity") ?: return run { skipped += type }
-                val place = add(id, card.string("name")) ?: return
+                val place = add(id, card.string("name"), card.optJSONObject("tap_action"), card.string("icon")) ?: return
                 // Its trend graph feature, the only one shown: the others are controls the tile offers
                 val trend = card.optJSONArray("features").objects().firstOrNull { it.string("type") == "trend-graph" }
                 if (trend != null) {
@@ -215,9 +235,14 @@ private class CardBuilder(private val prefix: String, private val names: Mutable
                 if (presetList.isNotEmpty()) presets[place] = presetList
             }
             in EntityCards -> {
-                val id = card.string("entity")
-                // Without an entity, e.g. a button that opens another page: nothing to show
-                if (id != null) add(id, card.string("name")) else skipped += type
+                // Without an entity, only a button that runs an action, e.g. a script: not one that opens another page
+                val place = add(card.string("entity"), card.string("name"), card.optJSONObject("tap_action"), card.string("icon"))
+                if (place == null) skipped += type
+                // A button card shows its state only with show_state, as in Home Assistant
+                else {
+                    if (type == "button" || type == "entity-button") taps[place]?.showsState = card.optBoolean("show_state", false)
+                    if (card.has("state_color") && !card.optBoolean("state_color", true)) taps[place]?.lightsWhenOn = false
+                }
             }
             else -> skipped += type.ifEmpty { "card without a type" }
         }
@@ -234,6 +259,65 @@ private val EntityCards = setOf(
     "entity", "sensor", "button", "entity-button", "light", "thermostat", "humidifier",
     "alarm-panel", "media-control", "picture-entity", "plant-status",
 )
+
+/**
+ * What OK on a dashboard card runs, where it's an action to run here: Home Assistant's
+ * `tap_action` "perform-action" (or the older "call-service"), or "toggle". [icon] is the card's own.
+ */
+class HaTap(val domain: String, val service: String, val data: JSONObject? = null, val target: JSONObject? = null, val icon: String? = null) {
+    /** Whether its button shows its entity's reading: a button card's `show_state`, off by default as in Home Assistant */
+    var showsState = true
+    /** Whether its button is lit while its entity is on: off only with the card's `state_color: false` */
+    var lightsWhenOn = true
+}
+
+/** States Home Assistant counts as on, for a button lit while its entity is on */
+fun haIsActive(state: String?) = state in setOf(
+    "on", "open", "opening", "home", "playing", "detected", "unlocked", "heat", "cool", "heat_cool", "auto", "cleaning", "active",
+)
+
+/**
+ * The action a card's `tap_action` runs, for [entity] (the card's, if it has one). Null for those
+ * that only open something (more-info, navigate, url, assist), "none", those Home Assistant asks to
+ * confirm first, and covers and locks, so a slip can't open the garage or a door. "toggle" on what
+ * already shows a switch or button stays that, and on a sensor does nothing.
+ */
+fun parseTap(action: JSONObject?, entity: String?, icon: String?): HaTap? {
+    if (action == null) return null
+    if (action.has("confirmation") && !action.isNull("confirmation") && action.opt("confirmation") != false) return null
+    return when (action.string("action")) {
+        "perform-action", "call-service" -> {
+            val name = action.string("perform_action") ?: action.string("service") ?: return null
+            val domain = name.substringBefore('.', "")
+            val service = name.substringAfter('.', "")
+            if (domain.isEmpty() || service.isEmpty() || domain in GuardedDomains) return null
+            val data = action.optJSONObject("data") ?: action.optJSONObject("service_data")
+            val target = action.optJSONObject("target")
+            // A target or data naming a cover or lock is guarded too
+            val named = listOfNotNull(target?.opt("entity_id"), data?.opt("entity_id")).flatMap { value ->
+                when (value) {
+                    is JSONArray -> value.items().filterIsInstance<String>()
+                    is String -> listOf(value)
+                    else -> emptyList()
+                }
+            }
+            if (named.any { it.substringBefore('.') in GuardedDomains }) return null
+            HaTap(domain, service, data, target, icon)
+        }
+        "toggle" -> {
+            val domain = entity?.substringBefore('.') ?: return null
+            if (isHaToggle(entity) || isHaAction(entity) || domain in GuardedDomains || domain in setOf("sensor", "binary_sensor", "weather")) return null
+            HaTap("homeassistant", "toggle", target = JSONObject().put("entity_id", entity), icon = icon)
+        }
+        else -> null
+    }
+}
+
+/** Covers and locks: never run from OK on a card here, so a slip can't open the garage or a door */
+private val GuardedDomains = setOf("cover", "lock")
+
+/** A button without an entity, in a card's ids: its action is in the card's taps */
+fun isTapKey(id: String) = id.startsWith("tap:")
 
 enum class CardTitleMark { Small, Split }
 

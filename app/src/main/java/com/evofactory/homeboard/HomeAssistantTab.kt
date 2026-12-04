@@ -112,6 +112,9 @@ class SensorCard(
     val trends: Map<Int, HaTrend> = emptyMap(),
     val presets: Map<Int, List<String>> = emptyMap(),
     val labels: Map<Int, String> = emptyMap(),
+    // What OK runs, by place in [ids], where the dashboard gives it an action to run: shown as a
+    // button. A button without an entity is a "tap:" key in [ids] (see isTapKey).
+    val taps: Map<Int, HaTap> = emptyMap(),
     // Where a title in [brackets] starts a card of its own within this block, by place in [ids], with
     // its title: drawn as separate cards, one under the other, in the block's column
     val splits: Map<Int, CardTitle> = emptyMap(),
@@ -353,7 +356,7 @@ fun HaAssistantTab(
                 AssistantCard(
                     up = up,
                     window = window,
-                    buttons = card.ids.count { isInteractive(it, entities) },
+                    buttons = card.ids.indices.count { card.isButton(it, entities) },
                     entered = entered == card.key,
                     onEnter = { entered = card.key },
                     onLeave = { entered = null },
@@ -943,9 +946,20 @@ private fun CardPart(
         // The name the dashboard gives it in this place
         val name = card.labels[position]
         // Its place among the buttons and switches, by position: an entity can show twice in a dashboard's block
-        val index = if (isInteractive(id, connection.entities)) card.ids.take(position).count { isInteractive(it, connection.entities) } else -1
+        val index = if (card.isButton(position, connection.entities)) (0 until position).count { card.isButton(it, connection.entities) } else -1
         card.graphs[id]?.let { graph ->
-            Box(Modifier.padding(vertical = CardBlockPad)) { HistoryGraph(connection, graph, names) }
+            // Titled by the heading it's under in the card
+            val title = card.subtitles.filterKeys { it <= position }.maxByOrNull { it.key }?.value ?: card.heading
+            Box(Modifier.padding(vertical = CardBlockPad)) {
+                HistoryGraph(
+                    connection, graph, names, title = title?.text ?: "History",
+                    modifier = Modifier
+                        .then(if (index == 0) Modifier.focusRequester(firstButton) else Modifier)
+                        .onFocusChanged { if (it.isFocused) onButtonFocused(index) }
+                        // Only once gone into the card
+                        .focusProperties { canFocus = entered },
+                )
+            }
             continue
         }
         if (isHaWeather(id)) {
@@ -954,6 +968,7 @@ private fun CardPart(
             }
             continue
         }
+        val tap = card.taps[position]
         if (index < 0) {
             val gauge = card.gauges[position]
             val trend = card.trends[position]
@@ -964,7 +979,7 @@ private fun CardPart(
             }
             continue
         }
-        if (isHaClimate(id)) {
+        if (isHaClimate(id) && tap == null) {
             ClimateReading(connection, id, name, card.presets[position], entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
             continue
         }
@@ -973,7 +988,9 @@ private fun CardPart(
             .onFocusChanged { if (it.isFocused) onButtonFocused(index) }
             // Only once gone into the card
             .focusProperties { canFocus = entered }
-        if (isHaToggle(id)) {
+        if (tap != null) {
+            ActionButton(connection, id, name = name, raised = raised, modifier = modifier, tap = tap, tapKey = "${card.key}:$position")
+        } else if (isHaToggle(id)) {
             ToggleRow(connection, id, name, modifier)
         } else if (isHaSelect(id)) {
             SelectRow(connection, id, name, modifier)
@@ -1007,6 +1024,10 @@ private fun CardHeading(heading: CardTitle, modifier: Modifier = Modifier) {
         }
     }
 }
+
+/** Whether the entity at [position] is something OK acts on: what its tap runs, or see isInteractive */
+private fun SensorCard.isButton(position: Int, entities: Map<String, HaEntity>) =
+    taps[position] != null || graphs.containsKey(ids[position]) || isInteractive(ids[position], entities)
 
 /** Buttons (scenes, scripts, buttons), switches (lights, switches, automations…) and selects: what OK acts on in a card */
 private fun isInteractive(id: String, entities: Map<String, HaEntity>) =
@@ -1315,41 +1336,55 @@ internal fun SwitchMark(on: Boolean, color: Color) {
     }
 }
 
-/** A scene, script or button, as a button the width of its card; greyed out until connected, and while one runs */
+/**
+ * A scene, script or button, as a button the width of its card; greyed out until connected, and
+ * while one runs. With a [tap], a dashboard card whose tap runs an action: OK runs that, known as
+ * [tapKey] while it runs, and it shows its entity's reading, if it has one.
+ */
 @Composable
-private fun ActionButton(connection: HaConnection, id: String, name: String?, raised: Boolean, modifier: Modifier) {
+private fun ActionButton(connection: HaConnection, id: String, name: String?, raised: Boolean, modifier: Modifier, tap: HaTap? = null, tapKey: String? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val entity = connection.entities[id]
-    val domainIcon = defaultHaIcon(id.substringBefore('.'), null, "")
+    val key = tapKey ?: id
+    val domainIcon = defaultHaIcon(if (isTapKey(id)) tap?.domain.orEmpty() else id.substringBefore('.'), null, "")
     val ready = connection.session != null && connection.runningAction == null
+    // Lit as a switch that's on while its entity is on (Home Assistant colours its icon then)
+    val lit = tap?.lightsWhenOn == true && entity != null && haIsActive(entity.state)
+    val content = if (lit) SwitchKnob else colors.onSurface
     Surface(
-        onClick = { connection.runAction(id, scope, context) },
+        onClick = { if (tap != null) connection.runTap(key, tap, scope, context) else connection.runAction(id, scope, context) },
         modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (raised) HigherSurface else RaisedSurface,
-            contentColor = if (ready) colors.onSurface else colors.onSurface.copy(alpha = 0.5f),
-            focusedContainerColor = colors.onSurface,
-            focusedContentColor = colors.inverseOnSurface,
+            containerColor = if (lit) SwitchOn else if (raised) HigherSurface else RaisedSurface,
+            contentColor = if (ready) content else content.copy(alpha = 0.5f),
+            // Lit, it stays lit when selected, outlined as a lit preset is
+            focusedContainerColor = if (lit) SwitchOn else colors.onSurface,
+            focusedContentColor = if (lit) SwitchKnob else colors.inverseOnSurface,
         ),
+        border = ClickableSurfaceDefaults.border(focusedBorder = if (lit) Border(BorderStroke(3.dp, colors.onSurface)) else Border.None),
     ) {
         Row(
             modifier = Modifier.heightIn(min = CardRow).padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MdiIcon(entity?.icon ?: domainIcon, fallback = domainIcon, color = LocalContentColor.current)
+            MdiIcon(tap?.icon ?: entity?.icon ?: domainIcon, fallback = domainIcon, color = LocalContentColor.current)
             Text(
-                name ?: entity?.name ?: id,
+                name ?: entity?.name ?: tap?.let { "${it.domain}.${it.service}" } ?: id,
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (connection.runningAction == id) Text("Running…", style = MaterialTheme.typography.bodySmall)
+            if (connection.runningAction == key) {
+                Text("Running…", style = MaterialTheme.typography.bodySmall)
+            } else if (tap?.showsState == true && entity != null && !isHaAction(id)) {
+                Text(entity.reading, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            }
         }
     }
 }

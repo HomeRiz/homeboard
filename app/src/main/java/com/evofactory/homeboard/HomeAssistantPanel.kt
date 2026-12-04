@@ -178,6 +178,22 @@ class HaConnection {
             }
         }
     }
+    /** Runs a dashboard card's tap action, known as [key] while it runs, unless an action is running or Home Assistant isn't connected; a failure shows as a toast */
+    fun runTap(key: String, tap: HaTap, scope: CoroutineScope, context: Context) {
+        val session = session ?: return notConnected(context)
+        if (runningAction != null) return
+        runningAction = key
+        scope.launch {
+            try {
+                session.perform(tap)
+            } catch (e: HaException) {
+                Toast.makeText(context, e.message, Toast.LENGTH_LONG).show()
+            } finally {
+                runningAction = null
+            }
+        }
+    }
+
     var status by mutableStateOf(HaStatus.Connecting)
         internal set
 

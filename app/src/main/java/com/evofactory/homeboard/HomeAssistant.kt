@@ -651,6 +651,22 @@ class HaSession internal constructor(private val socket: WebSocket, val baseUrl:
         callService(entityId, if (domain in PressedDomains) "press" else "turn_on")
     }
 
+    /** Runs what a dashboard card's tap runs: its action, with its data and target as the dashboard gives them */
+    suspend fun perform(tap: HaTap) {
+        AppLog.i("HomeAssistant", "Calling ${tap.domain}.${tap.service} from a dashboard card")
+        try {
+            command("call_service") {
+                put("domain", tap.domain)
+                put("service", tap.service)
+                tap.target?.let { put("target", it) }
+                tap.data?.let { put("service_data", it) }
+            }
+        } catch (e: HaException) {
+            if (e.message == NO_ANSWER) socket.cancel()
+            throw e
+        }
+    }
+
     /**
      * Calls [service] on [entityId]. No answer means the connection is most likely dead without
      * having noticed, e.g. after the TV changed network: it's dropped, so the next try reconnects

@@ -1,6 +1,19 @@
 package com.evofactory.homeboard
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Surface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
@@ -145,86 +158,288 @@ private fun rememberHistory(connection: HaConnection, graph: HaGraph): HistorySt
     return HistoryState(now, history, live)
 }
 
-/**
- * A history graph, as Home Assistant draws it: entities with a unit as lines, one chart per unit,
- * each with its entities below in their line's color; the others (on and off, open and closed,
- * states in words) as a bar per entity, colored by state over time
- */
-@Composable
-fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, String>) {
-    val history = rememberHistory(connection, graph)
+/** What a history graph shows from [start] to [end]: lines in charts by unit, the others as bars */
+private class HistoryLayout(
+    val start: Long,
+    val end: Long,
+    val series: Map<String, List<HaHistoryPoint>>,
+    val charts: List<Chart>,
+    val bars: List<GraphEntity>,
+) {
+    /** Every time a state was recorded in the window, each once, in order: where the cursor stops */
+    val stops: List<Long> = series.values.flatten().map { it.time }.filter { it in start..end }.distinct().sorted()
+}
+
+private fun historyLayout(history: HistoryState, graph: HaGraph, connection: HaConnection): HistoryLayout {
     val now = history.now
     val start = now - (graph.hours * 3_600_000).roundToLong()
     val series = graph.entities.associate { it.id to history.series(it.id, start) }
-
     // As Home Assistant: a line for what has a unit and a number, a bar for the rest
     val (lineEntities, barEntities) = graph.entities.partition { entity ->
         val state = connection.entities[entity.id]
         (state?.unit != null || state?.attributes?.has("state_class") == true) &&
             series[entity.id].orEmpty().any { it.state.toDoubleOrNull() != null }
     }
-    val colors = MaterialTheme.colorScheme
     // One chart per unit, each line in the color the card gives it, or the next of Home Assistant's
     var colorIndex = 0
     val charts = lineEntities.groupBy { connection.entities[it.id]?.unit }.map { (unit, entities) ->
         val lines = entities.map { it to (it.color ?: GraphColors[colorIndex++ % GraphColors.size]) }
         Chart(unit, lines, lines.map { (entity, color) -> color to series[entity.id].orEmpty() }, graph)
     }
-    // The scales' values as wide as the widest, so the charts line up
+    return HistoryLayout(start, now, series, charts, barEntities)
+}
+
+/** The scales' values as wide as the widest, so the charts line up */
+@Composable
+private fun scaleWidth(charts: List<Chart>): Dp {
     val measurer = rememberTextMeasurer()
     val labelStyle = MaterialTheme.typography.labelSmall
-    val density = LocalDensity.current
-    val labelWidth = with(density) {
+    return with(LocalDensity.current) {
         (charts.flatMap { listOf(it.highLabel, it.midLabel, it.lowLabel) }.maxOfOrNull { measurer.measure(it, labelStyle).size.width } ?: 0).toDp()
     }
+}
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        charts.forEach { chart ->
-            LineChart(chart, start, now, labelWidth)
-            // How long the chart covers, and its scale's unit, which the scale leaves out
-            Row(Modifier.fillMaxWidth()) {
-                Text("Last ${duration(graph.hours)}", style = MaterialTheme.typography.bodySmall, color = FaintText, maxLines = 1, modifier = Modifier.weight(1f))
-                chart.unit?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = FaintText, maxLines = 1) }
-            }
-            // Which line is which: the entity's icon in the line's color and its name, two per
-            // line, a long name cut short
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                chart.entities.chunked(2).forEach { pair ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        pair.forEach { (entity, color) ->
-                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                MdiIcon(connection.entities[entity.id]?.icon ?: "", color = color, size = 14.dp, fallback = "mdi:circle-medium")
-                                Text(
-                                    entity.name ?: names[entity.id] ?: connection.entities[entity.id]?.name ?: entity.id,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+/**
+ * A history graph, as Home Assistant draws it: entities with a unit as lines, one chart per unit,
+ * each with its entities below in their line's color; the others (on and off, open and closed,
+ * states in words) as a bar per entity, colored by state over time. Selected, it shows on a raised
+ * background, and OK opens it large with a cursor ([HistoryGraphDialog]).
+ */
+@Composable
+fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, String>, title: String = "History", modifier: Modifier = Modifier) {
+    val history = rememberHistory(connection, graph)
+    val layout = historyLayout(history, graph, connection)
+    val labelWidth = scaleWidth(layout.charts)
+    val colors = MaterialTheme.colorScheme
+    var open by remember { mutableStateOf(false) }
+    Surface(
+        onClick = { open = true },
+        // Within its place: a card's scrolling clips anything past it, which squared the corners
+        modifier = modifier,
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = Color.Transparent,
+            contentColor = colors.onSurface,
+            focusedContainerColor = HigherSurface,
+            focusedContentColor = colors.onSurface,
+        ),
+    ) {
+        Column(Modifier.padding(GraphInset), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            layout.charts.forEach { chart ->
+                LineChart(chart, layout.start, layout.end, labelWidth)
+                // How long the chart covers, and its scale's unit, which the scale leaves out
+                Row(Modifier.fillMaxWidth()) {
+                    Text("Last ${duration(graph.hours)}", style = MaterialTheme.typography.bodySmall, color = FaintText, maxLines = 1, modifier = Modifier.weight(1f))
+                    chart.unit?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = FaintText, maxLines = 1) }
+                }
+                // Which line is which: the entity's icon in the line's color and its name, two per
+                // line, a long name cut short
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    chart.entities.chunked(2).forEach { pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            pair.forEach { (entity, color) ->
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    MdiIcon(connection.entities[entity.id]?.icon ?: "", color = color, size = 14.dp, fallback = "mdi:circle-medium")
+                                    Text(
+                                        entityName(entity, names, connection),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
+            layout.bars.forEach { entity ->
+                Column {
+                    SensorReading(entity.id, connection.entities[entity.id], entity.name ?: names[entity.id], modifier = Modifier.heightIn(min = CardRow))
+                    val current = connection.entities[entity.id]
+                    // Each state in words, as the entity's reading would say it, e.g. "Open" for a door
+                    TimelineBar(layout.series[entity.id].orEmpty(), layout.start, layout.end, colors.onSurface.copy(alpha = 0.12f)) { state ->
+                        HaEntity(entity.id, state, current?.attributes ?: JSONObject()).reading
+                    }
+                }
+            }
+            // Under the charts' legends already
+            if (layout.charts.isEmpty()) {
+                Text("Last ${duration(graph.hours)}", style = MaterialTheme.typography.bodySmall, color = FaintText)
+            }
         }
-        barEntities.forEach { entity ->
-            Column {
-                SensorReading(entity.id, connection.entities[entity.id], entity.name ?: names[entity.id], modifier = Modifier.heightIn(min = CardRow))
-                val current = connection.entities[entity.id]
-                // Each state in words, as the entity's reading would say it, e.g. "Open" for a door
-                TimelineBar(series[entity.id].orEmpty(), start, now, colors.onSurface.copy(alpha = 0.12f)) { state ->
-                    HaEntity(entity.id, state, current?.attributes ?: JSONObject()).reading
+    }
+    if (open) HistoryGraphDialog(connection, layout, names, title, labelWidth) { open = false }
+}
+
+private fun entityName(entity: GraphEntity, names: Map<String, String>, connection: HaConnection) =
+    entity.name ?: names[entity.id] ?: connection.entities[entity.id]?.name ?: entity.id
+
+/**
+ * A history graph over the whole width of the screen and the height a dialog leaves, with a cursor
+ * on the last state recorded: Left and Right move it to the one before or after (a line's sample, a
+ * bar's change), more at a time while held; ⏪ and ⏩ move it to the 5 minutes on the clock before or
+ * after, ⏮ and ⏭ to the half hour. Each entity's
+ * state then shows by its name, with the time above. Up goes to the X.
+ */
+@Composable
+private fun HistoryGraphDialog(connection: HaConnection, layout: HistoryLayout, names: Map<String, String>, title: String, labelWidth: Dp, onDismiss: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    // Where the cursor is, or null on the last state recorded, which follows new ones as they come
+    var cursor by remember { mutableStateOf<Long?>(null) }
+    val time = (cursor ?: layout.stops.lastOrNull() ?: layout.end).coerceIn(layout.start, layout.end)
+    val colors = MaterialTheme.colorScheme
+    // The dialog's frame, padding and top row
+    val height = (LocalConfiguration.current.screenHeightDp - 160).coerceAtLeast(240).dp
+    TopDialog(title = title, onDismiss = onDismiss, fullWidth = true, contentFocus = { focus }) {
+        Column(Modifier.fillMaxWidth().height(height).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // The cursor's time, then each entity with its state then
+            Text(cursorTime(time), style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+            val entries = layout.charts.flatMap { chart -> chart.entities.map { (entity, color) -> entity to color } } + layout.bars.map { it to null }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                entries.chunked(3).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        row.forEach { (entity, color) ->
+                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                MdiIcon(connection.entities[entity.id]?.icon ?: "", color = color ?: colors.onSurfaceVariant, size = 16.dp, fallback = "mdi:circle-medium")
+                                Text(
+                                    entityName(entity, names, connection),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.weight(0.01f))
+                                val point = layout.series[entity.id].orEmpty().lastOrNull { it.time <= time }
+                                val attributes = connection.entities[entity.id]?.attributes ?: JSONObject()
+                                Text(point?.let { HaEntity(entity.id, it.state, attributes).reading } ?: "—", style = MaterialTheme.typography.bodyMedium, color = colors.onSurface, maxLines = 1)
+                            }
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+            val trailing = if (layout.charts.isEmpty()) 0.dp else labelWidth + 8.dp
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .focusRequester(focus)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        // ⏪ ⏩ to the 5 minutes before or after (14:35, 14:40…), ⏮ ⏭ to the half hour, on the
+                        // clock: from between two, the first press goes to the nearer one that way. Past the
+                        // last state recorded it follows new ones again.
+                        val jump = when (event.key) {
+                            Key.MediaRewind -> -5
+                            Key.MediaFastForward -> 5
+                            Key.MediaPrevious -> -30
+                            Key.MediaNext -> 30
+                            else -> null
+                        }
+                        if (jump != null) {
+                            val step = abs(jump) * 60_000L
+                            // On the TV's clock, not UTC's
+                            val offset = java.time.ZoneId.systemDefault().rules.getOffset(java.time.Instant.ofEpochMilli(time)).totalSeconds * 1000L
+                            val local = time + offset
+                            val target = (if (jump > 0) Math.floorDiv(local, step) * step + step else Math.floorDiv(local - 1, step) * step) - offset
+                            val last = layout.stops.lastOrNull() ?: layout.end
+                            cursor = if (target >= last) null else target.coerceAtLeast(layout.start)
+                            return@onPreviewKeyEvent true
+                        }
+                        val direction = when (event.key) {
+                            Key.DirectionLeft -> -1
+                            Key.DirectionRight -> 1
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        val stops = layout.stops
+                        if (stops.isEmpty()) return@onPreviewKeyEvent true
+                        // A press to the next state recorded, a sample of a line or a change of a bar; held,
+                        // faster and faster, up to 10 at a time
+                        val repeats = event.nativeKeyEvent.repeatCount
+                        val count = 1 + (repeats / 3).coerceAtMost(9)
+                        val here = stops.indexOfLast { it <= time }.coerceAtLeast(0)
+                        val next = (here + direction * count).coerceIn(0, stops.lastIndex)
+                        // On the last one it follows new ones again
+                        cursor = if (next == stops.lastIndex) null else stops[next]
+                        true
+                    }
+                    .focusable(),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val barHeight = 28.dp
+                    val axisHeight = 18.dp
+                    val count = layout.charts.size
+                    BoxWithConstraints(Modifier.weight(1f)) {
+                        val barsHeight = (barHeight + 22.dp) * layout.bars.size
+                        val chartHeight = if (count == 0) 0.dp else ((maxHeight - barsHeight - 10.dp * count) / count).coerceAtLeast(60.dp)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            layout.charts.forEach { chart -> LineChart(chart, layout.start, layout.end, labelWidth, chartHeight, time) }
+                            layout.bars.forEach { entity ->
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(entityName(entity, names, connection), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1)
+                                    val attributes = connection.entities[entity.id]?.attributes ?: JSONObject()
+                                    Box(Modifier.padding(end = trailing)) {
+                                        TimelineBar(layout.series[entity.id].orEmpty(), layout.start, layout.end, colors.onSurface.copy(alpha = 0.12f), barHeight) { state ->
+                                            HaEntity(entity.id, state, attributes).reading
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // The cursor, across every chart and bar
+                        Canvas(Modifier.matchParentSize().padding(end = trailing)) {
+                            val x = (time - layout.start).toFloat() / (layout.end - layout.start).coerceAtLeast(1) * size.width
+                            drawLine(colors.onSurface.copy(alpha = 0.8f), Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.5.dp.toPx())
+                        }
+                    }
+                    Box(Modifier.padding(end = trailing)) { TimeAxis(layout.start, layout.end, axisHeight) }
                 }
             }
         }
-        // Under the charts' legends already
-        if (charts.isEmpty()) {
-            Text(
-                "Last ${duration(graph.hours)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = FaintText,
-            )
+    }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+}
+
+/** "Today 14:32", "Yesterday 09:10", else the weekday and date with the time */
+private fun cursorTime(time: Long): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val moment = java.time.Instant.ofEpochMilli(time).atZone(zone)
+    val clock = moment.format(java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT))
+    val today = java.time.LocalDate.now(zone)
+    return when (moment.toLocalDate()) {
+        today -> "Today $clock"
+        today.minusDays(1) -> "Yesterday $clock"
+        else -> "${moment.format(java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM"))} $clock"
+    }
+}
+
+/** The times under a large graph: about one every 120 dp, on whole hours when they're an hour or more apart */
+@Composable
+private fun TimeAxis(start: Long, end: Long, height: Dp) {
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelSmall.copy(color = FaintText)
+    val formatter = remember { java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT) }
+    Canvas(Modifier.fillMaxWidth().height(height)) {
+        val span = (end - start).coerceAtLeast(1)
+        val count = (size.width / 120.dp.toPx()).toInt().coerceAtLeast(2)
+        val raw = span / count
+        // Steps people read: minutes, then hours
+        val steps = listOf(1, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440).map { it * 60_000L }
+        val step = steps.firstOrNull { it >= raw } ?: raw
+        val zone = java.time.ZoneId.systemDefault()
+        // Whole hours in the TV's time zone, not UTC's
+        val offset = zone.rules.getOffset(java.time.Instant.ofEpochMilli(start)).totalSeconds * 1000L
+        var tick = Math.floorDiv(start + offset + step - 1, step) * step - offset
+        while (tick <= end) {
+            val text = measurer.measure(java.time.Instant.ofEpochMilli(tick).atZone(zone).format(formatter), style)
+            val x = (tick - start).toFloat() / span * size.width
+            val left = (x - text.size.width / 2).coerceIn(0f, (size.width - text.size.width).coerceAtLeast(0f))
+            drawText(text, topLeft = Offset(left, (size.height - text.size.height) / 2))
+            tick += step
         }
     }
 }
@@ -369,12 +584,13 @@ private class Chart(
 
 /** A chart's lines from [start] to [end], with its scale at the right, [labelWidth] wide: a value at each grid line */
 @Composable
-private fun LineChart(chart: Chart, start: Long, end: Long, labelWidth: Dp) {
+private fun LineChart(chart: Chart, start: Long, end: Long, labelWidth: Dp, height: Dp = ChartHeight, cursor: Long? = null) {
     val low = chart.low
     val high = chart.high
     val lines = chart.lines
     val grid = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
-    Row(Modifier.fillMaxWidth().height(ChartHeight), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    val ring = MaterialTheme.colorScheme.surfaceVariant
+    Row(Modifier.fillMaxWidth().height(height), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Canvas(Modifier.weight(1f).fillMaxHeight()) {
             val stroke = 2.dp.toPx()
             val inset = stroke / 2
@@ -403,6 +619,15 @@ private fun LineChart(chart: Chart, start: Long, end: Long, labelWidth: Dp) {
                 points.lastOrNull()?.state?.toDoubleOrNull()?.let { if (drawing) path.lineTo(size.width, y(it)) }
                 drawPath(path, color, style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
+            // Large, a dot on each line where the cursor crosses it
+            if (cursor != null) {
+                lines.forEach { (color, points) ->
+                    val value = lineValue(points, cursor) ?: return@forEach
+                    val center = Offset(x(cursor), y(value))
+                    drawCircle(color, radius = 5.dp.toPx(), center = center)
+                    drawCircle(ring, radius = 5.dp.toPx(), center = center, style = Stroke(width = 2.dp.toPx()))
+                }
+            }
         }
         Box(Modifier.width(labelWidth).fillMaxHeight()) {
             Text(chart.highLabel, style = MaterialTheme.typography.labelSmall, color = FaintText, maxLines = 1, modifier = Modifier.align(Alignment.TopStart))
@@ -412,15 +637,27 @@ private fun LineChart(chart: Chart, start: Long, end: Long, labelWidth: Dp) {
     }
 }
 
+/** Where a line is at [time], between the points it joins, for the cursor's dot; null where it has a gap */
+private fun lineValue(points: List<HaHistoryPoint>, time: Long): Double? {
+    val index = points.indexOfLast { it.time <= time }
+    if (index < 0) return null
+    val value = points[index].state.toDoubleOrNull() ?: return null
+    val next = points.getOrNull(index + 1) ?: return value
+    val nextValue = next.state.toDoubleOrNull() ?: return value
+    val span = next.time - points[index].time
+    if (span <= 0) return value
+    return value + (nextValue - value) * (time - points[index].time) / span
+}
+
 /**
  * An entity's states from [start] to [end] as colored stretches of a bar, each with its [label]
  * where it fits; nothing where it had no state
  */
 @Composable
-private fun TimelineBar(points: List<HaHistoryPoint>, start: Long, end: Long, track: Color, label: (String) -> String) {
+private fun TimelineBar(points: List<HaHistoryPoint>, start: Long, end: Long, track: Color, height: Dp = TimelineHeight, label: (String) -> String) {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelSmall
-    Canvas(Modifier.fillMaxWidth().height(TimelineHeight)) {
+    Canvas(Modifier.fillMaxWidth().height(height)) {
         val round = CornerRadius(4.dp.toPx())
         val padding = 4.dp.toPx()
         fun x(time: Long) = ((time - start).toFloat() / (end - start).coerceAtLeast(1) * size.width).coerceIn(0f, size.width)
@@ -482,6 +719,8 @@ private val GraphColors = listOf(
 
 private val ChartHeight = 80.dp
 private val TimelineHeight = 20.dp
+// How far a selected graph's background reaches out around it
+private val GraphInset = 4.dp
 
 /** A scale's value: whole from 100 on, else to one decimal, without a trailing ".0" */
 private fun axisValue(value: Double): String =

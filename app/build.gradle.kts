@@ -17,7 +17,7 @@ android {
         applicationId = "com.evofactory.homeboard"
         minSdk = 28 // Android 9
         targetSdk = 36
-        versionCode = 39
+        versionCode = 40
         versionName = "1.3.0"
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
     }
