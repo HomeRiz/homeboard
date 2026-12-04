@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -459,6 +460,8 @@ private fun BoxWithConstraintsScope.SectionColumns(
     }
     // What shows of each neighbour once scrolled: what's left, shared between the two edges
     val sidePeek = ((maxWidth - columnWidth * shown - gap * (shown + 1)) / 2).coerceAtLeast(0.dp)
+    // Read here: inside the rows below, maxWidth isn't in reach
+    val viewWidth = maxWidth
     val sideways = rememberScrollState()
     // The column on the left of those shown whole, and the one selected
     var first by remember(viewIndex) { mutableIntStateOf(0) }
@@ -483,7 +486,9 @@ private fun BoxWithConstraintsScope.SectionColumns(
                     val left = inset + lead + (columnWidth + gap) * index
                     val right = left + columnWidth
                     val end = right + if (index < cards.size - 1) gap + peek else inset
-                    sideways.value.coerceIn((end - maxWidth).roundToPx(), (left - gap - peek).roundToPx())
+                    val fit = sideways.value.coerceIn((end - maxWidth).roundToPx(), (left - gap - peek).roundToPx())
+                    // Past the first column, at least far enough for what comes first to be off the screen whole
+                    if (leading.wholeOnly) maxOf(fit, lead.roundToPx()) else fit
                 }
             }
             sideways.animateScrollTo(target.coerceIn(0, sideways.maxValue))
@@ -519,7 +524,11 @@ private fun BoxWithConstraintsScope.SectionColumns(
             }
             // The columns, as a group the remote can be sent to
             Row(
-                modifier = Modifier.then(if (columnsFocus != null) Modifier.focusRequester(columnsFocus) else Modifier).focusGroup(),
+                modifier = Modifier
+                    .then(if (columnsFocus != null) Modifier.focusRequester(columnsFocus) else Modifier)
+                    // Room to scroll what comes first off the screen whole, even with few columns
+                    .then(if (leading?.wholeOnly == true) Modifier.widthIn(min = viewWidth - (inset + endRoom) * 2) else Modifier)
+                    .focusGroup(),
                 horizontalArrangement = Arrangement.spacedBy(gap),
             ) {
             cards.forEachIndexed { index, item ->
@@ -572,7 +581,13 @@ private fun BoxWithConstraintsScope.SectionColumns(
  * What comes before the columns and scrolls with them, e.g. the Home tab's camera, [width] wide
  * and [height] high: the cards next to it are no higher
  */
-class LeadingItem(val width: Dp, val height: Dp, val content: @Composable () -> Unit)
+class LeadingItem(
+    val width: Dp,
+    val height: Dp,
+    // Never partly on screen: scrolling past the first column moves it off whole
+    val wholeOnly: Boolean = false,
+    val content: @Composable () -> Unit,
+)
 
 // The share of the next column showing at first
 private const val FirstPeek = 0.1f

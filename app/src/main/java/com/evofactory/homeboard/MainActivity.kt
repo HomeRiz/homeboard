@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private var clipsShown by mutableStateOf(FrigateKind.entries.toList())
     private var clipPadding by mutableStateOf(FrigateCapture(FrigateCapture.CLIP_DEFAULT_S.toDouble(), FrigateCapture.CLIP_DEFAULT_S.toDouble()))
     private var blackBackground by mutableStateOf(false)
+    private var wholeVideoOnly by mutableStateOf(false)
     // What the Clips tab shows
     private var clipsKind by mutableStateOf(FrigateKind.Alert)
     private var cameraGridMaxHardware by mutableIntStateOf(MAX_HARDWARE_DEFAULT)
@@ -128,6 +129,7 @@ class MainActivity : ComponentActivity() {
         clipsShown = prefs.clipsShown
         clipPadding = prefs.clipPadding
         blackBackground = prefs.blackBackground
+        wholeVideoOnly = prefs.wholeVideoOnly
         cameraGridMaxHardware = prefs.cameraGridMaxHardware
         DebugOverlay.shown = prefs.showDebugInfo
         minimizeVideoStreams = prefs.minimizeVideoStreams
@@ -485,7 +487,7 @@ class MainActivity : ComponentActivity() {
                                         tabFocus = networkFocus,
                                         onSetUp = { haDialogOpen = true },
                                         sectionColumns = true,
-                                        leading = LeadingItem(cameraWidth, cameraWidth * 9f / 16f) { CameraBox(cameraWidth) },
+                                        leading = LeadingItem(cameraWidth, cameraWidth * 9f / 16f, wholeOnly = wholeVideoOnly) { CameraBox(cameraWidth) },
                                         columnsFocus = haSensorsFocus,
                                         modifier = Modifier.fillMaxSize(),
                                     )
@@ -755,6 +757,11 @@ class MainActivity : ComponentActivity() {
                             onBlackBackgroundChange = {
                                 blackBackground = it
                                 prefs.blackBackground = it
+                            },
+                            wholeVideoOnly = wholeVideoOnly,
+                            onWholeVideoOnlyChange = {
+                                wholeVideoOnly = it
+                                prefs.wholeVideoOnly = it
                             },
                             onDismiss = { launcherSettingsOpen = false },
                         )

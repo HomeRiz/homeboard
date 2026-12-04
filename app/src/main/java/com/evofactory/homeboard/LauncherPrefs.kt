@@ -213,6 +213,14 @@ class LauncherPrefs(context: Context) {
         get() = prefs.getBoolean("black_background", false)
         set(value) = prefs.edit { putBoolean("black_background", value) }
 
+    /**
+     * Never shows the Home tab's camera cut by the screen's edge: once the columns beside it scroll,
+     * they move it off the screen whole, even if that leaves room empty at the right (Advanced tab)
+     */
+    var wholeVideoOnly: Boolean
+        get() = prefs.getBoolean("whole_video_only", false)
+        set(value) = prefs.edit { putBoolean("whole_video_only", value) }
+
     /** Which lists the Clips tab offers (Frigate dialog): alerts, detections, saved clips. None hides the tab. */
     var clipsShown: List<FrigateKind>
         get() = FrigateKind.entries.filter { prefs.getBoolean("clips_${it.api}", true) }

@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -63,6 +64,8 @@ fun LauncherSettingsDialog(
     onImport: () -> Unit,
     blackBackground: Boolean,
     onBlackBackgroundChange: (Boolean) -> Unit,
+    wholeVideoOnly: Boolean,
+    onWholeVideoOnlyChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val replaceHome = catchHomeKey || reopenAfterHome
@@ -71,10 +74,9 @@ fun LauncherSettingsDialog(
     val serviceOn = rememberHomeOverrideServiceOn()
     var advanced by remember { mutableStateOf(false) }
     val advancedOption = remember { FocusRequester() }
-    val toggle = remember { FocusRequester() }
     // The item last on, to come back to from the top row
     val items = remember { ListFocus() }
-    val itemKeys = if (advanced) listOf("hours-", "hours+") else listOf("default", "catch", "reopen", "accessibility", "gray", "black", "export", "import")
+    val itemKeys = if (advanced) listOf("whole-video", "hours-", "hours+") else listOf("gray", "black", "default", "catch", "reopen", "accessibility", "export", "import")
     var defaultHome by remember { mutableStateOf(context.defaultHome()) }
     val prefs = remember { LauncherPrefs(context) }
     // An option turned on, once its explanation is accepted
@@ -115,19 +117,51 @@ fun LauncherSettingsDialog(
         buttons = listOf(DialogButton("Restart app") { context.restartApp() }),
         contentFocus = { items.current(itemKeys) },
     ) {
-        LaunchedEffect(Unit) { toggle.requestFocus() }
+        LaunchedEffect(Unit) { items.requester(if (blackBackground) "black" else "gray").requestFocus() }
         if (advanced) {
+            HomeOption(
+                title = "Never show a camera partly",
+                description = "On the Home tab, scrolling past the first Home Assistant column moves the camera off the screen whole, even if that leaves room empty at the right.",
+                checked = wholeVideoOnly,
+                onClick = { onWholeVideoOnlyChange(!wholeVideoOnly) },
+                modifier = Modifier.padding(start = 12.dp, top = 12.dp, end = 12.dp).focusRequester(advancedOption).then(items.row("whole-video")).ringToTop(),
+            )
+            MenuDivider()
             LauncherAdvancedSettings(
-                firstModifier = Modifier.focusRequester(advancedOption).then(items.row("hours-")).ringToTop(right = false),
+                firstModifier = items.row("hours-").ringToTop(right = false),
                 lastModifier = items.row("hours+").ringToTop(left = false),
             )
             return@TopDialog
         }
-        // First: where Android allows it, the one way that needs no Accessibility helper
+        // First: only the screen's background, cards and panels keep their grey. Its buttons sit at the
+        // right, away from the column the other options line up in, so Up and Down are set explicitly
+        val chosenBackground = items.requester(if (blackBackground) "black" else "gray")
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 12.dp, end = 12.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Background", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            OutlinedButton(
+                onClick = { onBlackBackgroundChange(false) },
+                modifier = items.row("gray").focusProperties { down = items.requester("default") }.ringToTop(right = false),
+            ) {
+                Text(if (blackBackground) "Gray" else "✓ Gray")
+            }
+            OutlinedButton(
+                onClick = { onBlackBackgroundChange(true) },
+                modifier = items.row("black").focusProperties { down = items.requester("default") }.ringToTop(left = false),
+            ) {
+                Text(if (blackBackground) "✓ Black" else "Black")
+            }
+        }
+        MenuDivider()
+        // Then, where Android allows it, the one way that needs no Accessibility helper
         DefaultHomeOption(
             state = defaultHome,
             onStateChange = { defaultHome = it },
-            modifier = Modifier.padding(start = 12.dp, top = 12.dp, end = 12.dp).focusRequester(toggle).then(items.row("default")).ringToTop(),
+            modifier = Modifier.padding(horizontal = 12.dp).then(items.row("default"))
+                .focusProperties { up = chosenBackground }.ringToTop(),
         )
         MenuDivider()
         HomeOption(
@@ -172,21 +206,6 @@ fun LauncherSettingsDialog(
             modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp).then(items.row("accessibility")).ringToTop(),
         ) {
             Text(if (accessibilityScreen) "Open Accessibility settings" else "Open TV settings")
-        }
-        MenuDivider()
-        // Only the screen's background: cards and panels keep their grey
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("Background", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            OutlinedButton(onClick = { onBlackBackgroundChange(false) }, modifier = items.row("gray").ringToTop(right = false)) {
-                Text(if (blackBackground) "Gray" else "✓ Gray")
-            }
-            OutlinedButton(onClick = { onBlackBackgroundChange(true) }, modifier = items.row("black").ringToTop(left = false)) {
-                Text(if (blackBackground) "✓ Black" else "Black")
-            }
         }
         MenuDivider()
         Row(
