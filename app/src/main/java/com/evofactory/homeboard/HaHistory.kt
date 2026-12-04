@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -103,7 +104,14 @@ private fun JSONObject.text(key: String): String? = if (isNull(key)) null else o
 private const val HISTORY_REFRESH_MS = 5 * 60_000L
 
 /** A graph's states as read from Home Assistant, with the changes since, and [now], the graph's right edge */
-private class HistoryState(val now: Long, private val history: Map<String, List<HaHistoryPoint>>, private val live: Map<String, List<HaHistoryPoint>>) {
+private class HistoryState(
+    val now: Long,
+    private val history: Map<String, List<HaHistoryPoint>>,
+    private val live: Map<String, List<HaHistoryPoint>>,
+    // Whether Home Assistant has sent the history yet, and why it didn't the last time it was asked
+    val loaded: Boolean,
+    val failure: String?,
+) {
     /** [id]'s states from [start] on, each change once, the first its state at [start] */
     fun series(id: String, start: Long): List<HaHistoryPoint> {
         val points = (history[id].orEmpty() + live[id].orEmpty()).sortedBy { it.time }
@@ -121,7 +129,8 @@ private class HistoryState(val now: Long, private val history: Map<String, List<
 private fun rememberHistory(connection: HaConnection, graph: HaGraph): HistoryState {
     val session = connection.session
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var history by remember(graph) { mutableStateOf<Map<String, List<HaHistoryPoint>>>(emptyMap()) }
+    var history by remember(graph) { mutableStateOf<Map<String, List<HaHistoryPoint>>?>(null) }
+    var failure by remember(graph) { mutableStateOf<String?>(null) }
     // Changes since the history was read
     val live = remember(graph) { mutableStateMapOf<String, List<HaHistoryPoint>>() }
     LaunchedEffect(session, graph) {
@@ -131,8 +140,10 @@ private fun rememberHistory(connection: HaConnection, graph: HaGraph): HistorySt
             try {
                 history = session.history(graph.entities.map { it.id }, since)
                 live.clear()
-            } catch (_: HaException) {
+                failure = null
+            } catch (e: HaException) {
                 // Logged by the exception; what was read stays
+                failure = e.message
             }
             delay(HISTORY_REFRESH_MS)
         }
@@ -155,7 +166,7 @@ private fun rememberHistory(connection: HaConnection, graph: HaGraph): HistorySt
         }
     }
 
-    return HistoryState(now, history, live)
+    return HistoryState(now, history.orEmpty(), live, history != null, failure)
 }
 
 /** What a history graph shows from [start] to [end]: lines in charts by unit, the others as bars */
@@ -271,7 +282,7 @@ fun HistoryGraph(connection: HaConnection, graph: HaGraph, names: Map<String, St
             }
         }
     }
-    if (open) HistoryGraphDialog(connection, layout, names, title, labelWidth) { open = false }
+    if (open) HistoryGraphDialog(connection, graph, layout, names, title) { open = false }
 }
 
 private fun entityName(entity: GraphEntity, names: Map<String, String>, connection: HaConnection) =
@@ -285,18 +296,44 @@ private fun entityName(entity: GraphEntity, names: Map<String, String>, connecti
  * state then shows by its name, with the time above. Up goes to the X.
  */
 @Composable
-private fun HistoryGraphDialog(connection: HaConnection, layout: HistoryLayout, names: Map<String, String>, title: String, labelWidth: Dp, onDismiss: () -> Unit) {
+private fun HistoryGraphDialog(connection: HaConnection, graph: HaGraph, cardLayout: HistoryLayout, names: Map<String, String>, title: String, onDismiss: () -> Unit) {
     val focus = remember { FocusRequester() }
+    // The period shown: the card's at first, or one of the buttons'
+    var hours by remember { mutableStateOf(graph.hours) }
+    val period = remember(hours) { if (hours == graph.hours) graph else HaGraph(graph.entities, hours, graph.minY, graph.maxY, graph.fitY) }
+    val periodHistory = if (period === graph) null else rememberHistory(connection, period)
+    // The period before stays until Home Assistant has sent the new one
+    var lastShown by remember { mutableStateOf(cardLayout) }
+    val layout = when {
+        periodHistory == null -> cardLayout
+        periodHistory.loaded -> historyLayout(periodHistory, period, connection)
+        else -> lastShown
+    }
+    SideEffect { lastShown = layout }
+    val reading = periodHistory?.loaded == false
+    val labelWidth = scaleWidth(layout.charts)
     // Where the cursor is, or null on the last state recorded, which follows new ones as they come
     var cursor by remember { mutableStateOf<Long?>(null) }
     val time = (cursor ?: layout.stops.lastOrNull() ?: layout.end).coerceIn(layout.start, layout.end)
     val colors = MaterialTheme.colorScheme
     // The dialog's frame, padding and top row
     val height = (LocalConfiguration.current.screenHeightDp - 160).coerceAtLeast(240).dp
-    TopDialog(title = title, onDismiss = onDismiss, fullWidth = true, contentFocus = { focus }) {
+    // From the longest to the shortest, so the shortest is next to the X
+    val buttons = HistoryPeriods.map { (label, periodHours) ->
+        DialogButton(label, selected = hours == periodHours) { hours = periodHours }
+    }
+    TopDialog(title = title, onDismiss = onDismiss, fullWidth = true, buttons = buttons, contentFocus = { focus }) {
         Column(Modifier.fillMaxWidth().height(height).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             // The cursor's time, then each entity with its state then
-            Text(cursorTime(time), style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(cursorTime(time), style = MaterialTheme.typography.titleMedium, color = colors.onSurface, modifier = Modifier.weight(1f))
+                val note = when {
+                    reading -> "Reading the last ${duration(hours)} from Home Assistant…"
+                    periodHistory?.failure != null -> "Home Assistant didn't send the last ${duration(hours)}: ${periodHistory.failure}"
+                    else -> null
+                }
+                note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (reading) FaintText else ErrorColor, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
             val entries = layout.charts.flatMap { chart -> chart.entities.map { (entity, color) -> entity to color } } + layout.bars.map { it to null }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 entries.chunked(3).forEach { row ->
@@ -361,10 +398,17 @@ private fun HistoryGraphDialog(connection: HaConnection, layout: HistoryLayout, 
                         // faster and faster, up to 10 at a time
                         val repeats = event.nativeKeyEvent.repeatCount
                         val count = 1 + (repeats / 3).coerceAtMost(9)
-                        val here = stops.indexOfLast { it <= time }.coerceAtLeast(0)
-                        val next = (here + direction * count).coerceIn(0, stops.lastIndex)
+                        // Each step at least 30 s on, so states recorded close together don't take a press each
+                        var target = time
+                        repeat(count) {
+                            target = if (direction > 0) {
+                                stops.firstOrNull { it >= target + MIN_CURSOR_STEP_MS } ?: stops.last()
+                            } else {
+                                stops.lastOrNull { it <= target - MIN_CURSOR_STEP_MS } ?: stops.first()
+                            }
+                        }
                         // On the last one it follows new ones again
-                        cursor = if (next == stops.lastIndex) null else stops[next]
+                        cursor = if (target >= stops.last()) null else target
                         true
                     }
                     .focusable(),
@@ -404,6 +448,20 @@ private fun HistoryGraphDialog(connection: HaConnection, layout: HistoryLayout, 
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 }
 
+// The least a press of Left or Right moves a large graph's cursor
+private const val MIN_CURSOR_STEP_MS = 30_000L
+
+// A large graph's periods, as its buttons show them, longest first
+private val HistoryPeriods = listOf(
+    "15 days" to 360.0,
+    "7 days" to 168.0,
+    "5 days" to 120.0,
+    "3 days" to 72.0,
+    "48 h" to 48.0,
+    "36 h" to 36.0,
+    "24 h" to 24.0,
+)
+
 /** "Today 14:32", "Yesterday 09:10", else the weekday and date with the time */
 private fun cursorTime(time: Long): String {
     val zone = java.time.ZoneId.systemDefault()
@@ -423,19 +481,23 @@ private fun TimeAxis(start: Long, end: Long, height: Dp) {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelSmall.copy(color = FaintText)
     val formatter = remember { java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT) }
+    val dayFormatter = remember { java.time.format.DateTimeFormatter.ofPattern("EEE d") }
     Canvas(Modifier.fillMaxWidth().height(height)) {
         val span = (end - start).coerceAtLeast(1)
         val count = (size.width / 120.dp.toPx()).toInt().coerceAtLeast(2)
         val raw = span / count
-        // Steps people read: minutes, then hours
-        val steps = listOf(1, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440).map { it * 60_000L }
+        // Steps people read: minutes, then hours, then days
+        val steps = listOf(1, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 4320, 10080).map { it * 60_000L }
         val step = steps.firstOrNull { it >= raw } ?: raw
         val zone = java.time.ZoneId.systemDefault()
         // Whole hours in the TV's time zone, not UTC's
         val offset = zone.rules.getOffset(java.time.Instant.ofEpochMilli(start)).totalSeconds * 1000L
         var tick = Math.floorDiv(start + offset + step - 1, step) * step - offset
         while (tick <= end) {
-            val text = measurer.measure(java.time.Instant.ofEpochMilli(tick).atZone(zone).format(formatter), style)
+            val moment = java.time.Instant.ofEpochMilli(tick).atZone(zone)
+            // Midnight by its day, since over several days the times alone don't say which
+            val label = if (span > 86_400_000L && moment.toLocalTime() == java.time.LocalTime.MIDNIGHT) moment.format(dayFormatter) else moment.format(formatter)
+            val text = measurer.measure(label, style)
             val x = (tick - start).toFloat() / span * size.width
             val left = (x - text.size.width / 2).coerceIn(0f, (size.width - text.size.width).coerceAtLeast(0f))
             drawText(text, topLeft = Offset(left, (size.height - text.size.height) / 2))
@@ -730,6 +792,7 @@ private fun axisValue(value: Double): String =
 private fun duration(hours: Double): String = when {
     hours < 1 -> "${(hours * 60).roundToInt()} minutes"
     hours == 1.0 -> "hour"
+    hours >= 72 && hours % 24 == 0.0 -> "${(hours / 24).toInt()} days"
     hours % 1 == 0.0 -> "${hours.toInt()} hours"
     else -> "$hours hours"
 }

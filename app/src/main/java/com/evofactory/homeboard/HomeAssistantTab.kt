@@ -983,6 +983,10 @@ private fun CardPart(
             ClimateReading(connection, id, name, card.presets[position], entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
             continue
         }
+        if (isHaCover(id) && tap == null) {
+            CoverReading(connection, id, name, entered, firstButton.takeIf { index == 0 }) { onButtonFocused(index) }
+            continue
+        }
         val modifier = Modifier
             .then(if (index == 0) Modifier.focusRequester(firstButton) else Modifier)
             .onFocusChanged { if (it.isFocused) onButtonFocused(index) }
@@ -1031,9 +1035,25 @@ private fun SensorCard.isButton(position: Int, entities: Map<String, HaEntity>) 
 
 /** Buttons (scenes, scripts, buttons), switches (lights, switches, automations…) and selects: what OK acts on in a card */
 private fun isInteractive(id: String, entities: Map<String, HaEntity>) =
-    isHaAction(id) || isHaToggle(id) || isHaSelect(id) || (isHaClimate(id) && presetModes(entities[id]).isNotEmpty())
+    isHaAction(id) || isHaToggle(id) || isHaSelect(id) || (isHaClimate(id) && presetModes(entities[id]).isNotEmpty()) ||
+        (isHaCover(id) && coverMoves(entities[id]).isNotEmpty())
 
 private fun isHaClimate(id: String) = id.substringBefore('.') == "climate"
+
+private fun isHaCover(id: String) = id.substringBefore('.') == "cover"
+
+/** What a cover can do, as Home Assistant's controls offer it: open, stop and close, by its supported features */
+private enum class CoverMove(val service: String, val label: String, val feature: Int) {
+    Open("open_cover", "Open", 1),
+    Stop("stop_cover", "Stop", 8),
+    Close("close_cover", "Close", 2),
+}
+
+/** A cover's moves, by its supported_features (open 1, close 2, stop 8); all three when it doesn't say */
+private fun coverMoves(entity: HaEntity?): List<CoverMove> {
+    val features = entity?.attributes?.optInt("supported_features", -1)?.takeIf { it >= 0 } ?: 11
+    return CoverMove.entries.filter { features and it.feature != 0 }
+}
 
 /** A climate's presets, e.g. KNX's "comfort", "standby", "economy" and "building_protection" */
 private fun presetModes(entity: HaEntity?): List<String> =
@@ -1120,65 +1140,158 @@ private fun ClimateReading(
     val entity = connection.entities[id]
     val presets = climatePresets(presetModes(entity), configured)
     val current = entity?.attributes?.optString("preset_mode")?.ifEmpty { null }
-    val ready = connection.session != null
-    val sideways = LocalSidewaysFocus.current
-    val requesters = remember(presets) { presets.map { FocusRequester() } }
-    var focusedIndex by remember { mutableIntStateOf(-1) }
     Column(Modifier.padding(bottom = if (presets.isEmpty()) 0.dp else CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardUnderGap)) {
         // With presets under it, the row keeps only its space above the text
         SensorReading(id, entity, name, modifier = if (presets.isEmpty()) Modifier.heightIn(min = CardRow) else Modifier.padding(top = CardRowInset))
         if (presets.isEmpty()) return@Column
-        val landing = presets.indexOf(current).coerceAtLeast(0)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            presets.forEachIndexed { index, preset ->
-                val on = preset == current
+        ButtonStrip(
+            presets.map { preset ->
                 val (fill, onFill) = presetColors(preset, colors.inverseOnSurface)
-                Surface(
-                    onClick = { connection.setPreset(id, preset, scope, context) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .then(if (index == landing && requester != null) Modifier.focusRequester(requester) else Modifier)
-                        .focusRequester(requesters[index])
-                        .onFocusChanged { state ->
-                            if (state.isFocused) {
-                                focusedIndex = index
-                                onFocused()
-                                sideways?.move = { right, go ->
-                                    val target = index + if (right) 1 else -1
-                                    (target in presets.indices).also { if (it && go) runCatching { requesters[target].requestFocus() } }
-                                }
-                            } else if (focusedIndex == index) {
-                                focusedIndex = -1
-                                sideways?.move = null
+                StripButton(presetIcon(preset), presetLabel(preset), lit = preset == current, fill = fill, onFill = onFill) {
+                    connection.setPreset(id, preset, scope, context)
+                }
+            },
+            landing = presets.indexOf(current).coerceAtLeast(0),
+            entered = entered,
+            requester = requester,
+            ready = connection.session != null,
+            onFocused = onFocused,
+        )
+    }
+}
+
+/** A button in a [ButtonStrip]: lit in [fill], with [onFill] on it; a button not [enabled] is dimmed and OK does nothing */
+private class StripButton(
+    val icon: String,
+    val label: String,
+    val lit: Boolean = false,
+    val fill: Color = SwitchOn,
+    val onFill: Color = SwitchKnob,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit,
+)
+
+/**
+ * A row of buttons under an entity's reading, icon over a short name, e.g. a climate's presets.
+ * Once in its card, Left and Right move between them, OK presses the one selected. [requester]
+ * lands on the one at [landing], and [onFocused] tells the card one of them is selected. Dimmed
+ * ones stay selectable, so the selection never jumps when one dims as the entity changes.
+ */
+@Composable
+private fun ButtonStrip(
+    buttons: List<StripButton>,
+    landing: Int,
+    entered: Boolean,
+    requester: FocusRequester?,
+    ready: Boolean,
+    onFocused: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sideways = LocalSidewaysFocus.current
+    val requesters = remember(buttons.size) { buttons.map { FocusRequester() } }
+    var focusedIndex by remember { mutableIntStateOf(-1) }
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        buttons.forEachIndexed { index, button ->
+            val on = button.lit
+            val active = ready && button.enabled
+            Surface(
+                onClick = { if (button.enabled) button.onClick() },
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (index == landing && requester != null) Modifier.focusRequester(requester) else Modifier)
+                    .focusRequester(requesters[index])
+                    .onFocusChanged { state ->
+                        if (state.isFocused) {
+                            focusedIndex = index
+                            onFocused()
+                            sideways?.move = { right, go ->
+                                val target = index + if (right) 1 else -1
+                                (target in buttons.indices).also { if (it && go) runCatching { requesters[target].requestFocus() } }
                             }
+                        } else if (focusedIndex == index) {
+                            focusedIndex = -1
+                            sideways?.move = null
                         }
-                        // Only once gone into the card
-                        .focusProperties { canFocus = entered },
-                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
-                    border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, colors.onSurface))),
-                    colors = ClickableSurfaceDefaults.colors(
-                        containerColor = if (on) fill else RaisedSurface,
-                        contentColor = when {
-                            on -> onFill
-                            ready -> colors.onSurface
-                            else -> colors.onSurface.copy(alpha = 0.5f)
-                        },
-                        focusedContainerColor = if (on) fill else colors.onSurface,
-                        focusedContentColor = if (on) onFill else colors.inverseOnSurface,
-                    ),
-                ) {
-                    Column(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 2.dp, vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        MdiIcon(presetIcon(preset), color = LocalContentColor.current)
-                        Text(presetLabel(preset), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    // Only once gone into the card
+                    .focusProperties { canFocus = entered },
+                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+                border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(3.dp, colors.onSurface))),
+                colors = ClickableSurfaceDefaults.colors(
+                    containerColor = if (on) button.fill else RaisedSurface,
+                    contentColor = when {
+                        on -> button.onFill
+                        active -> colors.onSurface
+                        else -> colors.onSurface.copy(alpha = 0.5f)
+                    },
+                    focusedContainerColor = if (on) button.fill else if (active) colors.onSurface else colors.onSurface.copy(alpha = 0.5f),
+                    focusedContentColor = if (on) button.onFill else colors.inverseOnSurface,
+                ),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 2.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    MdiIcon(button.icon, color = LocalContentColor.current)
+                    Text(button.label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
+    }
+}
+
+/**
+ * A cover (shutter, blind, curtain, garage door…): its reading, then Open, Stop and Close as it
+ * supports them, as Home Assistant's cover controls. The one it's doing is lit (Open while opening,
+ * Close while closing); Open is dimmed once it's fully open and Close once it's closed, unless
+ * Home Assistant only assumes its state. Lands on Stop.
+ */
+@Composable
+private fun CoverReading(
+    connection: HaConnection,
+    id: String,
+    name: String?,
+    entered: Boolean,
+    requester: FocusRequester?,
+    onFocused: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val entity = connection.entities[id]
+    val moves = coverMoves(entity)
+    val state = entity?.state
+    val attributes = entity?.attributes
+    val position = attributes?.takeIf { it.has("current_position") }?.optInt("current_position")
+    val assumed = attributes?.optBoolean("assumed_state") == true
+    val fullyOpen = if (position != null) position >= 100 else state == "open"
+    val fullyClosed = if (position != null) position <= 0 else state == "closed"
+    // Sideways for curtains, gates and doors, up and down for the rest
+    val sideways = attributes?.optString("device_class") in setOf("curtain", "gate", "door")
+    Column(Modifier.padding(bottom = CardBlockPad), verticalArrangement = Arrangement.spacedBy(CardUnderGap)) {
+        SensorReading(id, entity, name, modifier = Modifier.padding(top = CardRowInset))
+        ButtonStrip(
+            moves.map { move ->
+                val icon = when (move) {
+                    CoverMove.Open -> if (sideways) "mdi:arrow-expand-horizontal" else "mdi:arrow-up"
+                    CoverMove.Stop -> "mdi:stop"
+                    CoverMove.Close -> if (sideways) "mdi:arrow-collapse-horizontal" else "mdi:arrow-down"
+                }
+                val enabled = state != "unavailable" && when (move) {
+                    CoverMove.Open -> assumed || !(fullyOpen || state == "opening")
+                    CoverMove.Close -> assumed || !(fullyClosed || state == "closing")
+                    CoverMove.Stop -> true
+                }
+                val lit = (move == CoverMove.Open && state == "opening") || (move == CoverMove.Close && state == "closing")
+                StripButton(icon, move.label, lit = lit, enabled = enabled) { connection.moveCover(id, move.service, scope, context) }
+            },
+            landing = moves.indexOf(CoverMove.Stop).coerceAtLeast(0),
+            entered = entered,
+            requester = requester,
+            ready = connection.session != null,
+            onFocused = onFocused,
+        )
     }
 }
 

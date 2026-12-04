@@ -93,6 +93,9 @@ class DialogButton(
     val enabled: Boolean = true,
     val primary: Boolean = false,
     val focus: FocusRequester? = null,
+    // One of a choice, e.g. a period: filled while chosen, outlined otherwise. The same button
+    // either way, so it keeps the selection when pressed
+    val selected: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -256,7 +259,23 @@ fun TopDialog(
                                 if (button.primary) {
                                     Button(onClick = button.onClick, enabled = button.enabled, modifier = modifier) { Text(button.label) }
                                 } else {
-                                    OutlinedButton(onClick = button.onClick, enabled = button.enabled, modifier = modifier) { Text(button.label) }
+                                    // Chosen or not, one call, so a pressed choice keeps the selection
+                                    val scheme = MaterialTheme.colorScheme
+                                    OutlinedButton(
+                                        onClick = button.onClick,
+                                        enabled = button.enabled,
+                                        modifier = modifier,
+                                        colors = if (button.selected) {
+                                            OutlinedButtonDefaults.colors(
+                                                containerColor = scheme.onSurface.copy(alpha = 0.8f),
+                                                contentColor = scheme.inverseOnSurface,
+                                                focusedContainerColor = scheme.onSurface,
+                                                focusedContentColor = scheme.inverseOnSurface,
+                                            )
+                                        } else {
+                                            OutlinedButtonDefaults.colors()
+                                        },
+                                    ) { Text(button.label) }
                                 }
                             }
                             // An outlined button like the others, so the X has their colors; round

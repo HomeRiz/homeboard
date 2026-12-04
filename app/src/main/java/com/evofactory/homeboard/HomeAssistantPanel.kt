@@ -163,6 +163,18 @@ class HaConnection {
         }
     }
 
+    /** Opens, stops or closes a cover ([service]: open_cover, stop_cover, close_cover), if Home Assistant is connected; a failure shows as a toast */
+    fun moveCover(id: String, service: String, scope: CoroutineScope, context: Context) {
+        val session = session ?: return notConnected(context)
+        scope.launch {
+            try {
+                session.moveCover(id, service)
+            } catch (e: HaException) {
+                Toast.makeText(context, e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     /** Runs a scene or script or presses a button, unless one is running or Home Assistant isn't connected; a failure shows as a toast */
     fun runAction(id: String, scope: CoroutineScope, context: Context) {
         val session = session ?: return notConnected(context)

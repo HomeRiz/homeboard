@@ -645,6 +645,9 @@ class HaSession internal constructor(private val socket: WebSocket, val baseUrl:
     /** Puts a climate entity on one of its presets */
     suspend fun setPresetMode(entityId: String, preset: String) = callService(entityId, "set_preset_mode") { put("preset_mode", preset) }
 
+    /** Opens, stops or closes a cover: [service] is open_cover, stop_cover or close_cover */
+    suspend fun moveCover(entityId: String, service: String) = callService(entityId, service)
+
     /** Runs a scene or script, or presses a button */
     suspend fun run(entityId: String) {
         val domain = entityId.substringBefore('.')
