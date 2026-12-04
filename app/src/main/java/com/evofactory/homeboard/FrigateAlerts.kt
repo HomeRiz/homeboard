@@ -137,7 +137,11 @@ private const val CLIP_HOLD_STEP_MIN_MS = 500L
 private const val CLIP_EDGE_MS = 1_000L
 // How long a wider clip may take to be ready
 private const val CLIP_WIDEN_TIMEOUT_MS = 15_000L
+// Playing this long without a picture: the clip says why instead of "Buffering…", and the log says what its video is made of
+private const val CLIP_NO_PICTURE_MS = 3_000L
 private val CLIP_PROGRESS_HEIGHT = 6.dp
+// Room left at each side of a message in the middle of a clip: the chevrons (36 and 4 on each side) and a gap
+private val CLIP_MESSAGE_SIDES = 64.dp
 
 /**
  * The latest Frigate alerts, for the Alerts tab and the row above the app tiles. Keeps refreshing
@@ -960,6 +964,8 @@ private fun ClipPlayer(
     var ended by remember { mutableStateOf(false) }
     // Until the clip's first picture, black hides the last picture of the alert before
     var showingVideo by remember { mutableStateOf(false) }
+    // Why there's no picture while the clip plays (its sound, say), once that has lasted CLIP_NO_PICTURE_MS
+    var noPicture by remember { mutableStateOf<String?>(null) }
     var seeking by remember { mutableStateOf(false) }
     // Where Left or Right holds the play head, in ms, until the key is let go and the clip goes there
     var head by remember { mutableStateOf<Long?>(null) }
@@ -985,7 +991,8 @@ private fun ClipPlayer(
         }
     }
     val player = remember {
-        ExoPlayer.Builder(context)
+        // A PPS that Frigate's clips of some cameras have cut short is completed for the decoder
+        ExoPlayer.Builder(context, PpsRepairRenderersFactory(context))
             .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(client.http)))
             .build()
             .apply {
@@ -1003,6 +1010,7 @@ private fun ClipPlayer(
         AppLog.i("FrigateClip", "${alert.camera} ${alert.id}: opening, minimize streams ${if (minimizeStreams) "on" else "off"}")
         ended = false
         showingVideo = false
+        noPicture = null
         seeking = false
         head = null
         noneBefore = false
@@ -1051,6 +1059,36 @@ private fun ClipPlayer(
         onDispose { playerWatch.release() }
     }
     LifecycleStartEffect(player) { onStopOrDispose { player.pause() } }
+    // What Media3 does with this clip, in the log
+    DisposableEffect(player, alert.id) {
+        val events = ClipEvents("${alert.camera} ${alert.id}")
+        player.addAnalyticsListener(events)
+        onDispose { player.removeAnalyticsListener(events) }
+    }
+    // Playing without a picture: say so instead of "Buffering…", and log what the clip's video is made of
+    LaunchedEffect(player, alert.id, showingVideo) {
+        if (showingVideo) return@LaunchedEffect
+        var playedMs = 0L
+        while (playedMs < CLIP_NO_PICTURE_MS) {
+            delay(250)
+            if (player.isPlaying) playedMs += 250
+        }
+        val url = player.currentMediaItem?.localConfiguration?.uri?.toString() ?: return@LaunchedEffect
+        val format = player.videoFormat
+        val video = format?.let { f -> "${f.sampleMimeType?.substringAfter('/')?.uppercase() ?: "video"}${if (f.width > 0) " ${f.width}×${f.height}" else ""}" }
+        val decoder = player.videoDecoderCounters?.let { "the decoder took ${it.queuedInputBufferCount} frames and returned none" } ?: "no decoder opened"
+        AppLog.w("FrigateClip", "${alert.camera} ${alert.id}: playing for ${playedMs / 1000.0} s at ${player.currentPosition} ms without a picture; " +
+            "video ${video ?: "none selected"}; ${videoCounters(player)}")
+        val inspection = inspectClip(client.http, url)
+        AppLog.w("FrigateClip", "${alert.camera} ${alert.id}: ${inspection.summary}")
+        if (showingVideo) return@LaunchedEffect
+        noPicture = when {
+            format == null -> "This clip has no video the TV can play, only its sound."
+            inspection.videoSamples > 0 && inspection.videoKeyframes == 0 ->
+                "This clip's $video video has no frame marked as a keyframe, so the TV's player skips all of it and only the sound plays."
+            else -> "The sound plays, but no picture came from this clip's $video video: $decoder. The log (tag FrigateClip) has what the clip is made of."
+        }
+    }
 
     fun leaveSeekMode() {
         seeking = false
@@ -1253,10 +1291,11 @@ private fun ClipPlayer(
                 "${alert.title} · ${alertTime(alert)}",
                 Modifier.align(Alignment.TopStart).padding(EdgePadding),
             )
-            status?.let { ClipLabel(it) }
+            // In the middle, clear of the chevrons at the sides
+            (status ?: noPicture)?.let { ClipLabel(it, Modifier.padding(horizontal = CLIP_MESSAGE_SIDES), centered = true) }
             // What a press past an end is adding, instead of "Buffering…"
-            if (status == null) widening?.let { ClipLabel(it) }
-            if (status == null && widening == null && (!showingVideo || extending)) ClipStarting()
+            if (status == null && noPicture == null) widening?.let { ClipLabel(it, Modifier.padding(horizontal = CLIP_MESSAGE_SIDES), centered = true) }
+            if (status == null && noPicture == null && widening == null && (!showingVideo || extending)) ClipStarting()
             if (status == null && showingVideo && !playing && !ended) {
                 MdiIcon("mdi:play", size = 72.dp, color = Color.White)
             }
@@ -1390,11 +1429,12 @@ private fun clipProgress(player: Player, alert: FrigateAlert, known: Long?): Flo
 
 /** A chip over the video, readable over any picture */
 @Composable
-private fun ClipLabel(text: String, modifier: Modifier = Modifier) {
+private fun ClipLabel(text: String, modifier: Modifier = Modifier, centered: Boolean = false) {
     Text(
         text,
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSurface,
+        textAlign = if (centered) TextAlign.Center else null,
         modifier = modifier
             .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
             .padding(horizontal = 16.dp, vertical = 8.dp),
