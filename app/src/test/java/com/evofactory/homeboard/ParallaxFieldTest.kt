@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ParallaxFieldTest {
-    private val cameras = (1..8).map { Camera(name = "Camera $it", url = "rtsp://cam$it/main", substreamUrl = "rtsp://cam$it/sub") }
+    private val cameras = (1..8).map { Camera.withAddresses(name = "Camera $it", url = "rtsp://cam$it/main", substreamUrl = "rtsp://cam$it/sub") }
 
     /** Ten minutes at 10 frames a second, checking after each one */
     private fun run(budget: Int, check: (ParallaxField, Long) -> Unit) {

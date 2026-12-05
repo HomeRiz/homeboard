@@ -72,7 +72,7 @@ private const val FRIGATE_READ_TIMEOUT_MS = 30_000L
 
 // Saved clips in a case whose name starts with this, in any case, aren't shown: the user's way to keep
 // clips off the family TV
-private const val PRIVATE_CASE_PREFIX = "private"
+const val PRIVATE_CASE_PREFIX = "private"
 
 // Frigate's default pre_capture and post_capture, when its configuration can't be read
 private const val DEFAULT_CAPTURE_S = 5.0
@@ -494,6 +494,9 @@ class FrigateClient(private val server: FrigateServer) {
         return order.flatMap { name -> newest.filter { it.caseName == name } }
     }
 
+    /** Frigate's configuration as it gives it (`/api/config`), for importing its cameras. Throws [FrigateException]. */
+    suspend fun configuration(): String = get("/api/config") { it.string() }
+
     // Each camera's capture times, read once from Frigate's configuration, by "alert/driveway"
     @Volatile private var captureTimes: Map<String, FrigateCapture>? = null
 
@@ -600,7 +603,115 @@ class FrigateClient(private val server: FrigateServer) {
 
     private fun clipRange(alert: FrigateAlert): Pair<Long, Long> =
         floor(alert.startTime).toLong() to ceil(alert.endTime ?: (System.currentTimeMillis() / 1000.0)).toLong()
+
+    // Saving clips (Frigate's exports)
+
+    /**
+     * The login's role at Frigate, "admin" or "viewer" (or a custom role), from `/api/profile`; null
+     * when Frigate doesn't say. Only admins may file a saved clip in a case.
+     */
+    suspend fun role(): String? = try {
+        get("/api/profile") { JSONObject(it.string()).optString("role").ifEmpty { null } }
+    } catch (_: FrigateException) {
+        null
+    } catch (_: JSONException) {
+        null
+    }
+
+    /** Frigate's export cases, by name (Frigate 0.18 and later). Throws [FrigateException]. */
+    suspend fun cases(): List<FrigateCase> = get("/api/cases") { body ->
+        try {
+            val array = JSONArray(body.string())
+            (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+                .mapNotNull { json ->
+                    val id = json.opt("id")?.toString()?.takeIf { it.isNotEmpty() && it != "null" } ?: return@mapNotNull null
+                    FrigateCase(id, json.optString("name").ifEmpty { return@mapNotNull null })
+                }
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        } catch (_: JSONException) {
+            throw FrigateException("Frigate's list of export cases wasn't the JSON list it should be")
+        }
+    }
+
+    /** Makes a new export case, as Frigate's Export dialog does (admins only). Throws [FrigateException]. */
+    suspend fun createCase(name: String): FrigateCase {
+        val json = post("/api/cases", JSONObject().put("name", name), "make the case \"$name\"")
+        val id = json.opt("id")?.toString()?.takeIf { it.isNotEmpty() && it != "null" }
+            ?: throw FrigateException("Frigate made the case \"$name\" but didn't give its id")
+        return FrigateCase(id, json.optString("name").ifEmpty { name })
+    }
+
+    /**
+     * Asks Frigate to save the camera's recording of these times as a clip of its own, as its Export
+     * dialog does; returns the export's id, whose job [exportJob] follows. An empty [name] leaves it to
+     * Frigate, which names it by camera and times. Throws [FrigateException].
+     */
+    suspend fun startExport(camera: String, start: Long, end: Long, name: String, caseId: String?): String {
+        val body = JSONObject().put("source", "recordings")
+        if (name.isNotEmpty()) body.put("name", name)
+        if (caseId != null) body.put("export_case_id", caseId)
+        val json = post("/api/export/$camera/start/$start/end/$end", body, "save the clip")
+        return json.opt("export_id")?.toString()?.takeIf { it.isNotEmpty() && it != "null" }
+            ?: throw FrigateException("Frigate accepted the clip to save but gave no export id: ${json.toString().take(200)}")
+    }
+
+    /** Where Frigate is with saving a clip: queued, running, success, failed or cancelled. Throws [FrigateException]. */
+    suspend fun exportJob(id: String): FrigateExportJob = get("/api/jobs/export/$id") { body ->
+        val json = try {
+            JSONObject(body.string())
+        } catch (_: JSONException) {
+            throw FrigateException("Frigate's answer about saving the clip $id wasn't JSON")
+        }
+        val status = json.optString("status").ifEmpty { throw FrigateException("Frigate's answer about saving the clip $id had no status") }
+        FrigateExportJob(
+            status = status,
+            percent = json.optDouble("progress_percent").takeIf { !it.isNaN() },
+            error = json.optString("error_message").takeIf { it.isNotEmpty() && it != "null" },
+        )
+    }
+
+    /**
+     * POSTs JSON with the login. Frigate's refusals come with a `message` (or FastAPI's `detail`),
+     * which the error gives, with the HTTP status; [doing] says what was asked, e.g. "save the clip".
+     */
+    private suspend fun post(path: String, json: JSONObject, doing: String): JSONObject = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(server.url + path)
+            .post(json.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            http.newCall(request).execute().use { response ->
+                val text = response.body.string()
+                val reply = try { JSONObject(text) } catch (_: JSONException) { null }
+                if (response.code == 401) throw FrigateException("Frigate refused the login: check the username and password", stopRetrying = true)
+                if (!response.isSuccessful) {
+                    val reason = reply?.optString("message")?.takeIf { it.isNotEmpty() }
+                        ?: reply?.optString("detail")?.takeIf { it.isNotEmpty() && !it.startsWith("[") }
+                        ?: reply?.optJSONArray("detail")?.let { details ->
+                            (0 until details.length()).mapNotNull { details.optJSONObject(it)?.optString("msg") }.joinToString("; ")
+                        }
+                    val said = reason?.let { ": $it" } ?: ""
+                    throw FrigateException(
+                        when {
+                            response.code == 403 -> "Frigate refused to $doing for this login (HTTP 403)$said. Frigate lets only admins file saved clips in a case."
+                            response.code == 404 && reason == null -> "Frigate at ${server.url} has no $path (HTTP 404): this version of Frigate can't $doing for apps; Frigate 0.18 can."
+                            else -> "Frigate couldn't $doing (HTTP ${response.code})$said"
+                        },
+                    )
+                }
+                reply ?: throw FrigateException("Frigate's answer when asked to $doing wasn't JSON: ${text.take(200)}")
+            }
+        } catch (e: IOException) {
+            throw FrigateException(failureText(e), stopRetrying = trust.changed, unreachable = !trust.changed && isUnreachable(e), cause = e)
+        }
+    }
 }
+
+/** One of Frigate's export cases, which file saved clips together (Frigate 0.18) */
+data class FrigateCase(val id: String, val name: String)
+
+/** Where Frigate is with saving a clip (`/api/jobs/export/<id>`): [status] queued, running, success, failed or cancelled */
+data class FrigateExportJob(val status: String, val percent: Double?, val error: String?)
 
 /** Frigate's /api/config gives each camera's settings with the global ones already applied */
 private fun parseCaptureTimes(root: JSONObject): Map<String, FrigateCapture> {

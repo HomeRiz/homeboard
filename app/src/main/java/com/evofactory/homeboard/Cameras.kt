@@ -83,14 +83,25 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** An RTSP camera. Its address may include its login, so it's never logged or shown as is. */
+/**
+ * An RTSP camera. Its addresses may include its login, so they're never logged or shown as is.
+ *
+ * Each stream has up to two addresses, as on the iPad: through a relay (go2rtc's restream, e.g.
+ * Frigate's on port 8554) and direct to the camera. [useRelay] and [subUseRelay] choose which plays,
+ * null for the default: the relay for the main stream, the camera's own for the substream, each
+ * falling back to the other when it has only one. The other address is tried at once when the one
+ * chosen fails (see [fallbackUrl]).
+ */
 data class Camera(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
-    val url: String,
+    val relayUrl: String = "",
+    val directUrl: String = "",
     val useTcp: Boolean = true,
-    // A lighter stream of the same camera, if it has one: plays live in the Cameras tab
-    val substreamUrl: String = "",
+    val subRelayUrl: String = "",
+    val subDirectUrl: String = "",
+    val useRelay: Boolean? = null,
+    val subUseRelay: Boolean? = null,
     // Each stream's audio tracks; off, the player never sees them. Sound plays in full screen, from the main stream.
     val useAudio: Boolean = true,
     val useSubstreamAudio: Boolean = true,
@@ -98,13 +109,89 @@ data class Camera(
     val stretch: Boolean = false,
     val stretchSubstream: Boolean = true,
 ) {
+    /** Whether each stream plays through its relay, its default applied */
+    val playsRelay: Boolean get() = useRelay ?: true
+    val subPlaysRelay: Boolean get() = subUseRelay ?: false
+
+    /** The main stream's address that plays: the one chosen, or the other when it has only one */
+    val url: String get() = pickAddress(relayUrl, directUrl, playsRelay)
+
+    /** A lighter stream of the same camera, if it has one: plays live in the Cameras tab */
+    val substreamUrl: String get() = pickAddress(subRelayUrl, subDirectUrl, subPlaysRelay)
+
+    /** The main stream's other address, tried at once when [url] fails; "" without one */
+    val fallbackUrl: String get() = otherAddress(relayUrl, directUrl, url)
+    val substreamFallbackUrl: String get() = otherAddress(subRelayUrl, subDirectUrl, substreamUrl)
+
+    /** Whether [url] and [substreamUrl] are their relay's address */
+    val urlIsRelay: Boolean get() = relayUrl.isNotEmpty() && url == relayUrl
+    val substreamIsRelay: Boolean get() = subRelayUrl.isNotEmpty() && substreamUrl == subRelayUrl
+
+    /** Every address it has, for finding the same camera elsewhere */
+    val addresses: List<String> get() = listOf(relayUrl, directUrl, subRelayUrl, subDirectUrl).filter { it.isNotEmpty() }
+
     /** Address without the login, for display: e.g. 192.168.1.10 */
     val host: String get() = Uri.parse(url).host.orEmpty()
+
+    companion object {
+        /** go2rtc's RTSP port, which Frigate's restream keeps: an address on it is taken for a relay's */
+        const val RELAY_PORT = 8554
+
+        fun isRelayAddress(address: String): Boolean = RtspAddress.parse(address)?.port == RELAY_PORT
+
+        /**
+         * A camera with one address per stream, as the TV had before, or as an older file or an iPad's
+         * gives it: each filed as a relay's when on [RELAY_PORT], else as the camera's own
+         */
+        fun withAddresses(
+            id: String = UUID.randomUUID().toString(),
+            name: String,
+            url: String,
+            substreamUrl: String = "",
+            useTcp: Boolean = true,
+            useAudio: Boolean = true,
+            useSubstreamAudio: Boolean = true,
+            stretch: Boolean = false,
+            stretchSubstream: Boolean = true,
+        ): Camera {
+            val (relay, direct) = file(url)
+            val (subRelay, subDirect) = file(substreamUrl)
+            return Camera(
+                id, name, relay, direct, useTcp, subRelay, subDirect,
+                useAudio = useAudio, useSubstreamAudio = useSubstreamAudio, stretch = stretch, stretchSubstream = stretchSubstream,
+            )
+        }
+
+        private fun file(address: String): Pair<String, String> = when {
+            address.isEmpty() -> "" to ""
+            isRelayAddress(address) -> address to ""
+            else -> "" to address
+        }
+    }
 }
 
+private fun pickAddress(relay: String, direct: String, useRelay: Boolean): String =
+    if (useRelay) relay.ifEmpty { direct } else direct.ifEmpty { relay }
+
+private fun otherAddress(relay: String, direct: String, playing: String): String {
+    val other = if (playing == relay) direct else relay
+    return if (other == playing) "" else other
+}
+
+/**
+ * The settings files' and transfers' cameras, the iPad's format: `url` and `sub` are the addresses
+ * that play, which older builds read, then the four addresses and the choices, which an iPad or a
+ * newer TV reads instead
+ */
 fun camerasToJson(cameras: List<Camera>): String = JSONArray(
     cameras.map {
         JSONObject().put("id", it.id).put("name", it.name).put("url", it.url).put("tcp", it.useTcp).put("sub", it.substreamUrl)
+            .put("relayUrl", it.relayUrl).put("directUrl", it.directUrl)
+            .put("subRelayUrl", it.subRelayUrl).put("subDirectUrl", it.subDirectUrl)
+            .apply {
+                it.useRelay?.let { value -> put("useRelay", value) }
+                it.subUseRelay?.let { value -> put("subUseRelay", value) }
+            }
             .put("audio", it.useAudio).put("subAudio", it.useSubstreamAudio)
             .put("stretch", it.stretch).put("subStretch", it.stretchSubstream)
     },
@@ -114,17 +201,37 @@ fun camerasFromJson(json: String): List<Camera> {
     val array = JSONArray(json)
     return List(array.length()) { i ->
         array.getJSONObject(i).let {
-            Camera(
-                it.getString("id"),
-                it.getString("name"),
-                it.getString("url"),
-                it.optBoolean("tcp", true),
-                it.optString("sub"),
-                it.optBoolean("audio", true),
-                it.optBoolean("subAudio", true),
-                it.optBoolean("stretch", false),
-                it.optBoolean("subStretch", true),
-            )
+            val four = listOf("relayUrl", "directUrl", "subRelayUrl", "subDirectUrl")
+            if (four.any(it::has)) {
+                Camera(
+                    id = it.getString("id"),
+                    name = it.getString("name"),
+                    relayUrl = it.optString("relayUrl"),
+                    directUrl = it.optString("directUrl"),
+                    useTcp = it.optBoolean("tcp", true),
+                    subRelayUrl = it.optString("subRelayUrl"),
+                    subDirectUrl = it.optString("subDirectUrl"),
+                    useRelay = if (it.has("useRelay")) it.optBoolean("useRelay") else null,
+                    subUseRelay = if (it.has("subUseRelay")) it.optBoolean("subUseRelay") else null,
+                    useAudio = it.optBoolean("audio", true),
+                    useSubstreamAudio = it.optBoolean("subAudio", true),
+                    stretch = it.optBoolean("stretch", false),
+                    stretchSubstream = it.optBoolean("subStretch", true),
+                )
+            } else {
+                // Written before cameras had two addresses per stream
+                Camera.withAddresses(
+                    id = it.getString("id"),
+                    name = it.getString("name"),
+                    url = it.getString("url"),
+                    substreamUrl = it.optString("sub"),
+                    useTcp = it.optBoolean("tcp", true),
+                    useAudio = it.optBoolean("audio", true),
+                    useSubstreamAudio = it.optBoolean("subAudio", true),
+                    stretch = it.optBoolean("stretch", false),
+                    stretchSubstream = it.optBoolean("subStretch", true),
+                )
+            }
         }
     }
 }
@@ -198,6 +305,8 @@ fun MainCamera(
     ) {
         CameraView(
             url = camera.url,
+            fallbackUrl = camera.fallbackUrl,
+            viaRelay = camera.urlIsRelay,
             useTcp = camera.useTcp,
             modifier = Modifier.fillMaxSize(),
             minimizeStreams = minimizeStreams,
@@ -247,6 +356,8 @@ private val OkKeys = setOf(Key.DirectionCenter, Key.Enter, Key.NumPadEnter)
 fun FullScreenCamera(camera: Camera, minimizeStreams: Boolean, onCameraButton: (Int) -> Unit, onChannel: (Int) -> Unit, onClose: () -> Unit) {
     CameraView(
         url = camera.url,
+        fallbackUrl = camera.fallbackUrl,
+        viaRelay = camera.urlIsRelay,
         useTcp = camera.useTcp,
         minimizeStreams = minimizeStreams,
         useAudio = camera.useAudio,
@@ -349,6 +460,8 @@ fun CameraGrid(
                 key(hardware) {
                     CameraView(
                         url = camera.substreamUrl,
+                        fallbackUrl = camera.substreamFallbackUrl,
+                        viaRelay = camera.substreamIsRelay,
                         useTcp = camera.useTcp,
                         modifier = Modifier.fillMaxSize(),
                         compact = true,
@@ -555,9 +668,13 @@ fun CamerasDialog(
     onMaxHardwareChange: (Int) -> Unit,
     minimizeStreams: Boolean,
     onMinimizeStreamsChange: (Boolean) -> Unit,
+    // For "Import from Frigate"
+    frigate: FrigateServer,
+    onSetUpFrigate: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(CamerasTab.List) }
+    var importing by remember { mutableStateOf(false) }
     val advanced = tab == CamerasTab.Advanced
     val advancedOption = remember { FocusRequester() }
     val context = LocalContext.current
@@ -636,7 +753,8 @@ fun CamerasDialog(
             DialogTab("Advanced", selected = advanced) { tab = CamerasTab.Advanced },
         ),
         buttons = listOfNotNull(
-            DialogButton("Add camera", primary = true, focus = addButton) { editing = Camera(name = "", url = "") }.takeIf { tab == CamerasTab.List },
+            DialogButton("Add camera", primary = true, focus = addButton) { editing = Camera(name = "") }.takeIf { tab == CamerasTab.List },
+            DialogButton("Import from Frigate") { importing = true }.takeIf { tab == CamerasTab.List },
             // Without a screensaver screen to open, the TV's main settings open
             DialogButton("Test") { context.startActivity(Intent(context, ScreensaverTestActivity::class.java)) }
                 .takeIf { tab == CamerasTab.Screensaver },
@@ -790,6 +908,19 @@ fun CamerasDialog(
 
     testing?.let { camera ->
         CameraTestDialog(camera.name, camera.url, camera.substreamUrl, camera.useAudio, camera.useSubstreamAudio, onDismiss = { testing = null })
+    }
+
+    if (importing) {
+        FrigateCameraImportDialog(
+            frigate = frigate,
+            cameras = cameras,
+            onImport = onChange,
+            onSetUpFrigate = {
+                importing = false
+                onSetUpFrigate()
+            },
+            onDismiss = { importing = false },
+        )
     }
 
     editing?.let { camera ->

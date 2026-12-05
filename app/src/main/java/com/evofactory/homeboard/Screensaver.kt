@@ -213,6 +213,8 @@ private fun CameraRotation(cameras: List<Camera>, seconds: Int, minimizeStreams:
         }
         CameraView(
             url = camera.url,
+            fallbackUrl = camera.fallbackUrl,
+            viaRelay = camera.urlIsRelay,
             useTcp = camera.useTcp,
             modifier = Modifier.fillMaxSize(),
             minimizeStreams = minimizeStreams,

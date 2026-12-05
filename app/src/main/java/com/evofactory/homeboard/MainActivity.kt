@@ -673,6 +673,11 @@ class MainActivity : ComponentActivity() {
                                 minimizeVideoStreams = it
                                 prefs.minimizeVideoStreams = it
                             },
+                            frigate = frigate,
+                            onSetUpFrigate = {
+                                camerasOpen = false
+                                frigateOpen = true
+                            },
                             onDismiss = { camerasOpen = false },
                         )
                     }
@@ -822,17 +827,19 @@ class MainActivity : ComponentActivity() {
 
     /** Adds what's in the file. A camera whose name is already taken gets "(imported)" after its name. */
     private fun applyImport(file: SettingsFile) {
-        // The same camera, by its exact addresses, only takes the imported name. Each camera here
-        // matches one in the file; any more copies in the file aren't added.
-        val sameUrls = { a: Camera, b: Camera -> a.url == b.url && a.substreamUrl == b.substreamUrl }
-        val renamed = mutableMapOf<String, String>()
+        // The same camera, sharing any address whatever its login, takes the file's name, its four
+        // addresses and which of them play, as the iPad does. Each camera here matches one in the
+        // file; any more copies in the file aren't added.
+        fun keys(camera: Camera) = camera.addresses.mapNotNull(::rtspKey).toSet()
+        val sameCamera = { a: Camera, b: Camera -> keys(a).any(keys(b)::contains) }
+        val renamed = mutableMapOf<String, Camera>()
         val new = mutableListOf<Camera>()
         file.cameras.forEach { camera ->
-            val same = cameras.filter { sameUrls(it, camera) }
+            val same = cameras.filter { sameCamera(it, camera) }
             val free = same.firstOrNull { it.id !in renamed }
             when {
-                free != null -> renamed[free.id] = camera.name
-                same.isEmpty() && new.none { sameUrls(it, camera) } -> new += camera
+                free != null -> renamed[free.id] = camera
+                same.isEmpty() && new.none { sameCamera(it, camera) } -> new += camera
             }
         }
         val names = cameras.filter { it.id !in renamed }.map { it.name }.toMutableSet()
@@ -842,7 +849,15 @@ class MainActivity : ComponentActivity() {
             names += name
             return name
         }
-        val merged = cameras.map { camera -> renamed[camera.id]?.let { camera.copy(name = uniqueName(it)) } ?: camera } +
+        val merged = cameras.map { camera ->
+            renamed[camera.id]?.let {
+                camera.copy(
+                    name = uniqueName(it.name),
+                    relayUrl = it.relayUrl, directUrl = it.directUrl, subRelayUrl = it.subRelayUrl, subDirectUrl = it.subDirectUrl,
+                    useRelay = it.useRelay, subUseRelay = it.subUseRelay,
+                )
+            } ?: camera
+        } +
             new.map { it.copy(id = UUID.randomUUID().toString(), name = uniqueName(it.name)) }
         if (merged != cameras) saveCameras(merged)
         file.login?.let { server ->
@@ -889,7 +904,7 @@ class MainActivity : ComponentActivity() {
     private fun saveCameras(value: List<Camera>) {
         cameras = value
         prefs.cameras = value
-        pruneCameraSnapshots(this, value.flatMap { listOf(it.url, it.substreamUrl) })
+        pruneCameraSnapshots(this, value.flatMap { it.addresses })
     }
 
     private fun saveOrder(value: List<String>) {

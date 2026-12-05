@@ -109,7 +109,12 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface
 import kotlin.math.ceil
 import kotlin.math.floor
+import android.content.Context
+import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -202,6 +207,84 @@ class FrigateFeed(val client: FrigateClient) {
     private var moreToLoad = emptyMap<String, Boolean>()
     var loadingMore by mutableStateOf(emptySet<FrigateKind>())
     var moreErrors by mutableStateOf(emptyMap<FrigateKind, String>())
+
+    /** Clips being saved at Frigate, by the id of the alert or detection they're cut from (see [save]) */
+    var saving by mutableStateOf(emptyMap<String, FrigateSaving>())
+        private set
+
+    // Follows the saves' jobs, whatever happens to the clip or the dialog
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /**
+     * Saves the clip of [alert] from [start] to [end] (seconds since 1970) at Frigate, as its Export
+     * dialog does: named [name] (empty, Frigate names it by camera and times), in the case [caseId],
+     * or a new case named [newCase], or none. Throws [FrigateException] for what Frigate refused at once,
+     * for the dialog to show; once Frigate has queued it, follows its job until it's done, says so in a
+     * toast, and asks for the saved clips again.
+     */
+    suspend fun save(context: Context, alert: FrigateAlert, start: Long, end: Long, name: String, caseId: String?, newCase: String?) {
+        if (settingsNeeded) throw FrigateException("Frigate isn't connected: check its settings in HomeBoard settings → Frigate.")
+        var filed = caseId
+        if (newCase != null) {
+            val made = client.createCase(newCase)
+            AppLog.i("Frigate", "Made the case \"${made.name}\" (${made.id})")
+            filed = made.id
+        }
+        val exportId = client.startExport(alert.camera, start, end, name, filed)
+        AppLog.i("Frigate", "Saving ${alert.camera} $start–$end (${end - start} s) from ${alert.id} as \"$name\"" +
+            (filed?.let { " in case $it" } ?: "") + ": export $exportId")
+        saving = saving + (alert.id to FrigateSaving.Working(null))
+        val app = context.applicationContext
+        saveScope.launch { follow(app, exportId, alert.id, name) }
+    }
+
+    /** Asks Frigate how saving the clip goes until it's done. Frigate keeps a finished job for a while only: if it no longer knows it, the saved clips say whether it was saved. */
+    private suspend fun follow(context: Context, exportId: String, alertId: String, name: String) {
+        val started = System.currentTimeMillis()
+        val shown = if (name.isEmpty()) "the clip" else "\"$name\""
+        var failures = 0
+        fun done(state: FrigateSaving, message: String) {
+            saving = saving + (alertId to state)
+            if (state == FrigateSaving.Failed) AppLog.w("Frigate", "Export $exportId: $message")
+            else AppLog.i("Frigate", "Export $exportId: saved in ${(System.currentTimeMillis() - started) / 1000} s")
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+        while (true) {
+            delay(1_500)
+            try {
+                val job = client.exportJob(exportId)
+                failures = 0
+                when (job.status) {
+                    "success" -> {
+                        done(FrigateSaving.Saved, "Saved $shown in Frigate")
+                        load(FrigateKind.Export)
+                        return
+                    }
+                    "failed" -> {
+                        done(FrigateSaving.Failed, "Frigate couldn't save $shown: ${job.error ?: "its export failed without saying why; Frigate's log has the reason"}.")
+                        return
+                    }
+                    "cancelled" -> {
+                        done(FrigateSaving.Failed, "Saving $shown was cancelled in Frigate.")
+                        return
+                    }
+                    else -> saving = saving + (alertId to FrigateSaving.Working(job.percent))
+                }
+            } catch (e: FrigateException) {
+                failures++
+                // No longer known, or Frigate too old to say: the saved clips tell
+                load(FrigateKind.Export)
+                if (exports?.any { it.id == "export-$exportId" } == true) {
+                    done(FrigateSaving.Saved, "Saved $shown in Frigate")
+                    return
+                }
+                if (failures >= 5 || System.currentTimeMillis() - started > 30 * 60_000L) {
+                    done(FrigateSaving.Failed, "Lost track of saving $shown: Frigate didn't say how its export $exportId went (${e.message}). It may still show in Saved.")
+                    return
+                }
+            }
+        }
+    }
 
     /** What the Clips tab shows of a kind, for [camera] */
     fun list(kind: FrigateKind): List<FrigateAlert>? = when (kind) {
@@ -309,6 +392,13 @@ class FrigateFeed(val client: FrigateClient) {
         }
         return page + older
     }
+}
+
+/** Where saving a clip at Frigate is (see [FrigateFeed.save]) */
+sealed interface FrigateSaving {
+    data class Working(val percent: Double?) : FrigateSaving
+    data object Saved : FrigateSaving
+    data object Failed : FrigateSaving
 }
 
 /** Null while Frigate isn't set up */
@@ -704,6 +794,7 @@ fun FrigateClipPlayer(feed: FrigateFeed, minimizeStreams: Boolean) {
         // Going through the clips goes on past the last page
         LaunchedEffect(alert.id) { if (index >= alerts.size - 5) feed.loadMore(alert.kind) }
         ClipPlayer(
+            feed = feed,
             client = feed.client,
             alert = alert,
             // Newest first, as in the row and the grid
@@ -946,10 +1037,14 @@ private fun alertTime(alert: FrigateAlert, timeOnly: Boolean = false): String {
  * the recording before it and goes back as far as there is; Right at the end adds up to 10 s of the
  * recording after it and goes on from where it is. Where Frigate has nothing more, a red mark shows
  * at that end of the bar. ⏩ and ⏪ change the speed, 1×, 2× or 4×, and ⏯ pauses, in either.
+ * In seek mode, Up selects Save at the top right (alerts and detections only), and OK there opens
+ * "Save clip" (see [FrigateSaveClipDialog]); Down or Back goes back to the bar. The remote's ⏺
+ * (`KEYCODE_MEDIA_RECORD`) opens it at once, in either mode.
  */
 @OptIn(UnstableApi::class)
 @Composable
 private fun ClipPlayer(
+    feed: FrigateFeed,
     client: FrigateClient,
     alert: FrigateAlert,
     newer: FrigateAlert?,
@@ -982,6 +1077,10 @@ private fun ClipPlayer(
     // "Adding 8 seconds to the beginning": while the wider clip comes, and 1.5 s after it plays
     var widening by remember { mutableStateOf<String?>(null) }
     var wideningShown by remember { mutableStateOf<Job?>(null) }
+    // In seek mode, Up selects Save, and OK there opens "Save clip"
+    var saveSelected by remember { mutableStateOf(false) }
+    var savingClip by remember { mutableStateOf(false) }
+    val canSave = alert.kind != FrigateKind.Export && window != null
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     val frame = remember { AspectRatioFrameLayout(context).apply { resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT } }
@@ -1092,6 +1191,7 @@ private fun ClipPlayer(
 
     fun leaveSeekMode() {
         seeking = false
+        saveSelected = false
         head = null
         AppLog.i("FrigateClip", "${alert.id}: seek mode off")
     }
@@ -1200,11 +1300,12 @@ private fun ClipPlayer(
 
     CloseOnHomePress(onDismiss)
     Dialog(
-        // Back leaves seek mode first
-        onDismissRequest = { if (seeking) leaveSeekMode() else onDismiss() },
+        // Back leaves Save, then seek mode, first
+        onDismissRequest = { if (saveSelected) saveSelected = false else if (seeking) leaveSeekMode() else onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        LaunchedEffect(Unit) { focus.requestFocus() }
+        // Again once "Save clip" closes
+        LaunchedEffect(savingClip) { if (!savingClip) runCatching { focus.requestFocus() } }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1213,6 +1314,21 @@ private fun ClipPlayer(
                 .onPreviewKeyEvent { event ->
                     val down = event.type == KeyEventType.KeyDown
                     val first = down && event.nativeKeyEvent.repeatCount == 0
+                    // Save selected: OK opens "Save clip", Down or Back go back to the bar, the rest wait
+                    if (saveSelected) {
+                        when (event.key) {
+                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> if (!down) {
+                                AppLog.i("FrigateClip", "${alert.id}: Save clip")
+                                savingClip = true
+                            }
+                            Key.MediaRecord -> if (first) savingClip = true
+                            Key.DirectionDown -> if (first) saveSelected = false
+                            Key.Escape -> if (!down) saveSelected = false
+                            Key.Back -> return@onPreviewKeyEvent false
+                            else -> Unit
+                        }
+                        return@onPreviewKeyEvent true
+                    }
                     when (event.key) {
                         // On release, like Back
                         Key.Escape -> { if (!down) { if (seeking) leaveSeekMode() else onDismiss() }; true }
@@ -1229,6 +1345,9 @@ private fun ClipPlayer(
                             if (first && !seeking) {
                                 seeking = true
                                 AppLog.i("FrigateClip", "${alert.id}: seek mode on")
+                            } else if (first && canSave) {
+                                head = null
+                                saveSelected = true
                             }
                             true
                         }
@@ -1262,6 +1381,14 @@ private fun ClipPlayer(
                                     // Again from there, if it had ended
                                     player.playWhenReady = player.playWhenReady || ended
                                 }
+                            }
+                            true
+                        }
+                        // The remote's ⏺ opens "Save clip" at once, in either mode
+                        Key.MediaRecord -> {
+                            if (first && canSave) {
+                                AppLog.i("FrigateClip", "${alert.id}: Save clip, from the record button")
+                                savingClip = true
                             }
                             true
                         }
@@ -1299,8 +1426,17 @@ private fun ClipPlayer(
             if (status == null && showingVideo && !playing && !ended) {
                 MdiIcon("mdi:play", size = 72.dp, color = Color.White)
             }
-            // Clips always play on the TV's hardware video pipeline
-            if (DebugOverlay.shown) PipelineLabel(gpu = false, Modifier.align(Alignment.TopEnd).padding(EdgePadding))
+            Row(
+                Modifier.align(Alignment.TopEnd).padding(EdgePadding),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Shown in seek mode, and while saving, to say how it goes
+                val saving = feed.saving[alert.id]
+                if (canSave && (seeking || saving is FrigateSaving.Working)) SaveClipButton(saving, saveSelected)
+                // Clips always play on the TV's hardware video pipeline
+                if (DebugOverlay.shown) PipelineLabel(gpu = false)
+            }
             // In seek mode, Left and Right move the play head instead
             if (newer != null && !seeking) SwitchChevron("mdi:chevron-left", Modifier.align(Alignment.CenterStart))
             if (older != null && !seeking) SwitchChevron("mdi:chevron-right", Modifier.align(Alignment.CenterEnd))
@@ -1314,6 +1450,35 @@ private fun ClipPlayer(
                 }
             }
         }
+        if (savingClip) {
+            window?.let { (start, end) ->
+                FrigateSaveClipDialog(feed, alert, start, end) {
+                    savingClip = false
+                    saveSelected = false
+                }
+            }
+        }
+    }
+}
+
+/** Save at the top right of a clip in seek mode, which Up selects; then how saving goes: "Saving 40%", "Saved" */
+@Composable
+private fun SaveClipButton(state: FrigateSaving?, selected: Boolean) {
+    val (icon, label) = when (state) {
+        is FrigateSaving.Working -> "mdi:content-save-move" to (state.percent?.let { "Saving ${it.toInt()}%" } ?: "Saving…")
+        FrigateSaving.Saved -> "mdi:content-save-check" to "Saved"
+        else -> "mdi:content-save" to "Save"
+    }
+    val content = if (selected) MaterialTheme.colorScheme.inverseOnSurface else Color.White
+    Row(
+        Modifier
+            .background(if (selected) MaterialTheme.colorScheme.onSurface else Color.Black.copy(alpha = 0.7f), RoundedCornerShape(50))
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MdiIcon(icon, size = 24.dp, color = content)
+        Text(label, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), color = content)
     }
 }
 

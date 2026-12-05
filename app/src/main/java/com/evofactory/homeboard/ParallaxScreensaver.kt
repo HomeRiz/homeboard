@@ -359,6 +359,8 @@ fun CameraParallax(cameras: List<Camera>, minimizeStreams: Boolean, showProgress
                         DisposableEffect(Unit) { onDispose { statuses.remove(camera.id) } }
                         CameraStream(
                             url = camera.substreamUrl,
+                            fallbackUrl = camera.substreamFallbackUrl,
+                            viaRelay = camera.substreamIsRelay,
                             useTcp = camera.useTcp,
                             sink = sink,
                             minimizeStreams = minimizeStreams,

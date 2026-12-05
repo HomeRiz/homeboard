@@ -19,6 +19,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -32,9 +33,11 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 
 /**
- * Adds or edits one camera: its name, then its main stream and optional substream, each with its
- * RTSP address, whether to stretch it to 16:9 and whether to use its audio track. The transport is
- * in the Advanced tab. Test connects to the streams as entered, without saving them.
+ * Adds or edits one camera: its name, then its main stream and optional substream, each with two
+ * RTSP addresses, through a relay (e.g. Frigate's restream) and direct to the camera, which one plays
+ * ("Use relay", when it has both; the other is tried at once when it fails), whether to stretch it to
+ * 16:9 and whether to use its audio track. The transport is in the Advanced tab. Test connects to the
+ * streams as entered, without saving them.
  */
 @OptIn(ExperimentalTvMaterial3Api::class) // FilterChip
 @Composable
@@ -45,8 +48,12 @@ fun CameraDialog(
     onDismiss: () -> Unit,
 ) {
     var name by remember { mutableStateOf(camera.name) }
-    var url by remember { mutableStateOf(camera.url) }
-    var substream by remember { mutableStateOf(camera.substreamUrl) }
+    var relay by remember { mutableStateOf(camera.relayUrl) }
+    var direct by remember { mutableStateOf(camera.directUrl) }
+    var subRelay by remember { mutableStateOf(camera.subRelayUrl) }
+    var subDirect by remember { mutableStateOf(camera.subDirectUrl) }
+    var useRelay by remember { mutableStateOf(camera.playsRelay) }
+    var subUseRelay by remember { mutableStateOf(camera.subPlaysRelay) }
     var useTcp by remember { mutableStateOf(camera.useTcp) }
     var useAudio by remember { mutableStateOf(camera.useAudio) }
     var useSubstreamAudio by remember { mutableStateOf(camera.useSubstreamAudio) }
@@ -56,29 +63,36 @@ fun CameraDialog(
     var testing by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val nameField = remember { FocusRequester() }
-    val urlField = remember { FocusRequester() }
-    val substreamField = remember { FocusRequester() }
     val saveButton = remember { FocusRequester() }
     val fields = remember { ListFocus() }
-    val canTest = isValidRtspUrl(url.trim()) && (substream.isBlank() || isValidRtspUrl(substream.trim()))
+
+    // As saved: the addresses trimmed, and the choices that play
+    val edited = camera.copy(
+        name = name.trim(),
+        relayUrl = relay.trim(),
+        directUrl = direct.trim(),
+        subRelayUrl = subRelay.trim(),
+        subDirectUrl = subDirect.trim(),
+        // The default stays null, so it follows the addresses given later
+        useRelay = if (useRelay) null else false,
+        subUseRelay = if (subUseRelay) true else null,
+        useTcp = useTcp,
+        useAudio = useAudio,
+        useSubstreamAudio = useSubstreamAudio,
+        stretch = stretch,
+        stretchSubstream = stretchSubstream,
+    )
+    val addresses = listOf(edited.relayUrl, edited.directUrl, edited.subRelayUrl, edited.subDirectUrl)
+    val canTest = edited.url.isNotEmpty() && addresses.all { it.isEmpty() || isValidRtspUrl(it) }
     val canSave = name.isNotBlank() && canTest
     val title = if (isNew) "Add camera" else "Edit camera"
+    val invalid = listOf("main stream's relay", "main stream's direct", "substream's relay", "substream's direct")
+        .zip(addresses).firstOrNull { (_, address) -> address.isNotEmpty() && !isValidRtspUrl(address) }?.first
 
     fun save() {
         if (!canSave) return
         keyboard?.hide()
-        onSave(
-            camera.copy(
-                name = name.trim(),
-                url = url.trim(),
-                useTcp = useTcp,
-                substreamUrl = substream.trim(),
-                useAudio = useAudio,
-                useSubstreamAudio = useSubstreamAudio,
-                stretch = stretch,
-                stretchSubstream = stretchSubstream,
-            ),
-        )
+        onSave(edited)
         onDismiss()
     }
 
@@ -99,9 +113,10 @@ fun CameraDialog(
             if (advanced) {
                 fields.current(listOf("tcp", "udp"))
             } else {
-                fields.current(listOf("name", "stretch", "audio", "url", "substreamStretch", "substreamAudio", "substream"))
+                fields.current(listOf("name") + STREAM_KEYS.flatMap { prefix -> STREAM_ROWS.map { prefix + it } })
             }
         },
+        hint = invalid?.let { "The $it address must start with rtsp:// and have the camera's or relay's address" },
     ) {
         if (advanced) {
             Row(
@@ -133,87 +148,128 @@ fun CameraDialog(
             imeAction = ImeAction.Next,
             onImeAction = {
                 keyboard?.hide()
-                urlField.requestFocus()
+                fields.requester("main:relay").requestFocus()
             },
             modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 12.dp, end = 12.dp).focusRequester(nameField).then(fields.row("name")).ringToTop()
                 // The switches are at the end of the line in between: the remote would go past them
-                .focusProperties { down = fields.requester("stretch") },
+                .focusProperties { down = fields.requester("main:useRelay") },
         )
-        StreamTitle("Main Stream") {
-            SwitchToggle(
-                "Stretch to 16:9",
-                stretch,
-                { stretch = !stretch },
-                fields.row("stretch").ringToTop(right = false).focusProperties {
-                    up = nameField
-                    down = urlField
-                },
-            )
-            SwitchToggle(
-                "Use audio track",
-                useAudio,
-                { useAudio = !useAudio },
-                fields.row("audio").ringToTop(left = false).focusProperties {
-                    up = nameField
-                    down = urlField
-                },
-            )
-        }
-        TvTextField(
-            value = url,
-            onValueChange = { url = it },
-            placeholder = "rtsp://user:password@192.168.1.10:554/stream",
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Next,
-            onImeAction = {
-                keyboard?.hide()
-                substreamField.requestFocus()
-            },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).focusRequester(urlField).then(fields.row("url")).ringToTop()
-                .focusProperties {
-                    up = fields.requester("stretch")
-                    down = fields.requester("substreamStretch")
-                },
+        StreamFields(
+            "Main Stream", "main:", fields, up = nameField, down = fields.requester("sub:useRelay"),
+            relay = relay, onRelay = { relay = it }, relayPlaceholder = "rtsp://user:password@frigate:8554/front_door",
+            direct = direct, onDirect = { direct = it }, directPlaceholder = "rtsp://user:password@192.168.1.10:554/stream1",
+            useRelay = useRelay, onUseRelay = { useRelay = it },
+            stretch = stretch, onStretch = { stretch = it }, audio = useAudio, onAudio = { useAudio = it },
+            onDone = { fields.requester("sub:relay").requestFocus() },
+            scope = this,
         )
-        StreamTitle("Sub Stream (for small previews)") {
-            SwitchToggle(
-                "Stretch to 16:9",
-                stretchSubstream,
-                { stretchSubstream = !stretchSubstream },
-                fields.row("substreamStretch").ringToTop(right = false).focusProperties {
-                    up = urlField
-                    down = substreamField
-                },
-            )
-            SwitchToggle(
-                "Use audio track",
-                useSubstreamAudio,
-                { useSubstreamAudio = !useSubstreamAudio },
-                fields.row("substreamAudio").ringToTop(left = false).focusProperties {
-                    up = urlField
-                    down = substreamField
-                },
-            )
-        }
-        TvTextField(
-            value = substream,
-            onValueChange = { substream = it },
-            placeholder = "Optional",
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Done,
-            onImeAction = {
-                keyboard?.hide()
-                if (canSave) saveButton.requestFocus()
-            },
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
-                .focusRequester(substreamField).then(fields.row("substream")).ringToTop()
-                .focusProperties { up = fields.requester("substreamStretch") },
+        StreamFields(
+            "Sub Stream (for small previews)", "sub:", fields, up = fields.requester("main:direct"), down = null,
+            relay = subRelay, onRelay = { subRelay = it }, relayPlaceholder = "Optional",
+            direct = subDirect, onDirect = { subDirect = it }, directPlaceholder = "Optional",
+            useRelay = subUseRelay, onUseRelay = { subUseRelay = it },
+            stretch = stretchSubstream, onStretch = { stretchSubstream = it }, audio = useSubstreamAudio, onAudio = { useSubstreamAudio = it },
+            onDone = { if (canSave) saveButton.requestFocus() },
+            scope = this,
         )
         LaunchedEffect(Unit) { nameField.requestFocus() }
     }
     if (testing) {
-        CameraTestDialog(name.trim(), url.trim(), substream.trim(), useAudio, useSubstreamAudio, onDismiss = { testing = false })
+        CameraTestDialog(edited.name, edited.url, edited.substreamUrl, useAudio, useSubstreamAudio, onDismiss = { testing = false })
     }
+}
+
+// Each stream's rows, after its prefix ("main:", "sub:"), in the remote's order
+private val STREAM_KEYS = listOf("main:", "sub:")
+private val STREAM_ROWS = listOf("useRelay", "stretch", "audio", "relay", "direct")
+
+/**
+ * One stream: its title with its switches at the end of the line, then its relay's address and the
+ * camera's own, each under its label. "Use relay" is greyed out unless it has both: with one, it
+ * shows whether that one is the relay's. Down from the switches goes to the relay's address, and Up
+ * from it back to them; [up] is above the switches, [down] below the camera's address.
+ */
+@Composable
+private fun StreamFields(
+    title: String,
+    key: String,
+    fields: ListFocus,
+    up: FocusRequester,
+    down: FocusRequester?,
+    relay: String,
+    onRelay: (String) -> Unit,
+    relayPlaceholder: String,
+    direct: String,
+    onDirect: (String) -> Unit,
+    directPlaceholder: String,
+    useRelay: Boolean,
+    onUseRelay: (Boolean) -> Unit,
+    stretch: Boolean,
+    onStretch: (Boolean) -> Unit,
+    audio: Boolean,
+    onAudio: (Boolean) -> Unit,
+    onDone: () -> Unit,
+    scope: TopDialogScope,
+) = with(scope) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val both = relay.isNotBlank() && direct.isNotBlank()
+    val relayField = fields.requester("${key}relay")
+    val directField = fields.requester("${key}direct")
+    val switchFocus = Modifier.focusProperties {
+        this.up = up
+        this.down = relayField
+    }
+    StreamTitle(title) {
+        SwitchToggle(
+            "Use relay",
+            if (both) useRelay else relay.isNotBlank(),
+            { if (both) onUseRelay(!useRelay) },
+            fields.row("${key}useRelay").ringToTop(right = false).then(switchFocus),
+            enabled = both,
+        )
+        SwitchToggle("Stretch to 16:9", stretch, { onStretch(!stretch) }, fields.row("${key}stretch").then(switchFocus))
+        SwitchToggle("Use audio track", audio, { onAudio(!audio) }, fields.row("${key}audio").ringToTop(left = false).then(switchFocus))
+    }
+    FieldLabel("Relay")
+    TvTextField(
+        value = relay,
+        onValueChange = onRelay,
+        placeholder = relayPlaceholder,
+        keyboardType = KeyboardType.Uri,
+        imeAction = ImeAction.Next,
+        onImeAction = {
+            keyboard?.hide()
+            directField.requestFocus()
+        },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).then(fields.row("${key}relay")).ringToTop()
+            .focusProperties { this.up = fields.requester("${key}useRelay") },
+    )
+    FieldLabel("Direct to camera")
+    TvTextField(
+        value = direct,
+        onValueChange = onDirect,
+        placeholder = directPlaceholder,
+        keyboardType = KeyboardType.Uri,
+        imeAction = if (down == null) ImeAction.Done else ImeAction.Next,
+        onImeAction = {
+            keyboard?.hide()
+            onDone()
+        },
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = if (down == null) 12.dp else 0.dp)
+            .then(fields.row("${key}direct")).ringToTop()
+            .focusProperties { if (down != null) this.down = down },
+    )
+}
+
+/** A field's name over it */
+@Composable
+private fun FieldLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, top = 6.dp, bottom = 2.dp),
+    )
 }
 
 /** A stream's title over its address, with its [switches] at the end of the line */
@@ -231,11 +287,12 @@ private fun StreamTitle(title: String, switches: @Composable () -> Unit) {
 
 /** A [label] and a small switch, which OK turns on or off */
 @Composable
-private fun SwitchToggle(label: String, on: Boolean, onToggle: () -> Unit, modifier: Modifier) {
+private fun SwitchToggle(label: String, on: Boolean, onToggle: () -> Unit, modifier: Modifier, enabled: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onToggle,
-        modifier = modifier,
+        // Greyed out, still selectable, so the remote's way through the row doesn't change
+        modifier = modifier.graphicsLayer { alpha = if (enabled) 1f else 0.4f },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         colors = ClickableSurfaceDefaults.colors(

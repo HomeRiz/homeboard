@@ -47,7 +47,7 @@ class LauncherPrefs(context: Context) {
         get() = prefs.getString("cameras", null)?.let(::camerasFromJson)
             // Earlier versions had a single camera
             ?: prefs.getString("camera_url", null)?.takeIf { it.isNotEmpty() }?.let { url ->
-                listOf(Camera(id = "camera1", name = "Camera", url = url, useTcp = prefs.getBoolean("camera_tcp", true)))
+                listOf(Camera.withAddresses(id = "camera1", name = "Camera", url = url, useTcp = prefs.getBoolean("camera_tcp", true)))
             }
             ?: emptyList()
         set(value) = prefs.edit {

@@ -278,6 +278,10 @@ fun CameraView(
     url: String,
     useTcp: Boolean,
     modifier: Modifier = Modifier,
+    // The stream's other address (relay or direct), tried at once when [url] fails; "" without one
+    fallbackUrl: String = "",
+    // Whether [url] is the relay's address, for the messages
+    viaRelay: Boolean = false,
     compact: Boolean = false,
     fallbackPictureUrl: String? = null,
     minimizeStreams: Boolean = false,
@@ -335,7 +339,7 @@ fun CameraView(
     }
     val withAudio = useAudio && (fullScreenSound || fullScreen)
     CameraConnecting(
-        url, useTcp, if (copied != null) VideoTarget.ToSink(copied) else VideoTarget.InView(video), frame, status, snapshots, compact, minimizeStreams, useAudio, withAudio,
+        url, fallbackUrl, viaRelay, useTcp, if (copied != null) VideoTarget.ToSink(copied) else VideoTarget.InView(video), frame, status, snapshots, compact, minimizeStreams, useAudio, withAudio,
         // Heard in full screen only
         audible = withAudio && fullScreen,
         stretch, waitForOtherPlayers, onLiveChange, onVideoAspect,
@@ -414,6 +418,8 @@ fun CameraView(
 @Composable
 private fun CameraConnecting(
     url: String,
+    fallbackUrl: String,
+    viaRelay: Boolean,
     useTcp: Boolean,
     target: VideoTarget,
     frame: AspectRatioFrameLayout?,
@@ -439,12 +445,12 @@ private fun CameraConnecting(
     // Not while the TV goes to sleep: the launcher shows again for a moment when the screensaver ends for standby
     val screenOn = ScreenState.interactive
     if (mayConnect) {
-        if (screenOn) LifecycleStartEffect(url, useTcp, useAudio, withAudio, minimizeStreams) {
+        if (screenOn) LifecycleStartEffect(url, fallbackUrl, useTcp, useAudio, withAudio, minimizeStreams) {
             // Asked again just before this (MainActivity.onStart): the TV may have started going to sleep since
             if (!ScreenState.interactive) return@LifecycleStartEffect onStopOrDispose { }
             val snapshotInterval = if (compact) COMPACT_SNAPSHOT_INTERVAL_MS else SNAPSHOT_INTERVAL_MS
             val connection = CameraConnection(
-                context, url, useTcp, useAudio, withAudio, audible, stretch, target, frame, status, snapshots, snapshotInterval, minimizeStreams,
+                context, url, fallbackUrl, viaRelay, useTcp, useAudio, withAudio, audible, stretch, target, frame, status, snapshots, snapshotInterval, minimizeStreams,
             )
             current.value = connection
             onStopOrDispose {
@@ -476,6 +482,9 @@ private fun CameraConnecting(
 fun CameraStream(
     url: String,
     useTcp: Boolean,
+    // As for CameraView
+    fallbackUrl: String = "",
+    viaRelay: Boolean = false,
     sink: VideoSink,
     minimizeStreams: Boolean,
     useAudio: Boolean,
@@ -500,7 +509,7 @@ fun CameraStream(
     )
     LaunchedEffect(shown) { onStatus(shown) }
     CameraConnecting(
-        url, useTcp, VideoTarget.ToSink(sink), null, status, snapshots, compact = true, minimizeStreams, useAudio,
+        url, fallbackUrl, viaRelay, useTcp, VideoTarget.ToSink(sink), null, status, snapshots, compact = true, minimizeStreams, useAudio,
         withAudio = false, audible = false, stretch, waitForOtherPlayers, onLiveChange = {}, onVideoAspect,
     )
 }
@@ -613,6 +622,10 @@ private const val STUCK_PLAYER_MESSAGE = "A stuck video player is holding a deco
 private class CameraConnection(
     private val context: Context,
     private val url: String,
+    // The other address, relay or direct, tried at once when the one playing fails; "" without one
+    private val fallbackUrl: String,
+    // Whether [url] is the relay's
+    private val viaRelay: Boolean,
     private val useTcp: Boolean,
     // Off, its audio tracks are taken out of the camera's description, so the player never sees them
     private val useAudio: Boolean,
@@ -643,6 +656,20 @@ private class CameraConnection(
     private var lastSavedAt = 0L
     private var lastNetwork = connectivity.activeNetwork
     private var needsNewPlayer = false
+
+    // The address connected to: [url], or [fallbackUrl] once [url] failed
+    private var currentUrl = url
+    // In this round of attempts, the other address is being tried after one failed, and why that one did
+    private var otherTried = false
+    private var firstFailure: String? = null
+    private val currentIsRelay get() = (currentUrl == url) == viaRelay
+
+    /** "Relay (192.168.1.30)" or "Direct (192.168.1.10)", when the stream has both */
+    private fun route(address: String = currentUrl): String? {
+        if (fallbackUrl.isEmpty()) return null
+        val relay = (address == url) == viaRelay
+        return "${if (relay) "Relay" else "Direct"} (${Uri.parse(address).host.orEmpty()})"
+    }
     private var replacingPlayer = false
 
     // What the camera last described, from the player's thread
@@ -677,6 +704,8 @@ private class CameraConnection(
     }
 
     private var player = createPlayer()
+    // The address [player] was made for
+    private var playerUrl = url
 
     private fun createPlayer() = ExoPlayer.Builder(context, if (decodersTakeTurns) OneAtATimeRenderers(context) else DefaultRenderersFactory(context))
         .setLoadControl(
@@ -693,7 +722,7 @@ private class CameraConnection(
                     .setSocketFactory(CameraSocketFactory(::onDescription))
                     // Debug builds log the RTSP exchange with the camera (logcat tag RtspClient)
                     .setDebugLoggingEnabled(context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
-                    .createMediaSource(MediaItem.fromUri(url)),
+                    .createMediaSource(MediaItem.fromUri(currentUrl)),
             )
             when (target) {
                 is VideoTarget.ToSink -> setVideoSurface(target.sink.surface)
@@ -772,9 +801,18 @@ private class CameraConnection(
         override fun onAvailable(network: Network) {
             if (network == lastNetwork) return
             AppLog.i(TAG, "Player $logId: the network changed")
+            // Starts again from the address chosen, without trying the other first
+            currentUrl = url
+            firstFailure = null
             when (status.phase) {
-                Phase.Live, Phase.Connecting -> lose("The TV's network changed", unreachable = true)
-                Phase.RetryScheduled -> attempt()
+                Phase.Live, Phase.Connecting -> {
+                    otherTried = true
+                    lose("The TV's network changed", unreachable = true)
+                }
+                Phase.RetryScheduled -> {
+                    otherTried = false
+                    attempt()
+                }
                 else -> Unit
             }
         }
@@ -828,15 +866,21 @@ private class CameraConnection(
         if (status.phase == Phase.WaitingForNetwork) {
             AppLog.i(TAG, "TV address ${address.hostAddress} after ${now - waitingForNetworkSince} ms")
         }
-        if (status.lostAt != null) {
+        // Trying the other address right after one failed isn't a retry: both make one
+        if (status.lostAt != null && !otherTried) {
             status.retries += 1
             AppLog.i(TAG, "Player $logId retry ${status.retries}")
+        }
+        if (fallbackUrl.isNotEmpty()) {
+            val host = Uri.parse(currentUrl).host.orEmpty()
+            AppLog.i(TAG, "Player $logId connecting " + if (currentIsRelay) "through the relay at $host" else "directly to the camera at $host")
         }
         status.cameraAnswered = null
         status.phase = Phase.Connecting
         attemptStartedAt = now
         val network = connectivity.activeNetwork
-        if (needsNewPlayer || network != lastNetwork) replacePlayer()
+        // The player's source is its address: another one takes a new player
+        if (needsNewPlayer || network != lastNetwork || playerUrl != currentUrl) replacePlayer()
         lastNetwork = network
         player.stop()
         player.prepare()
@@ -853,6 +897,7 @@ private class CameraConnection(
         playerWatch.release()
         replacingPlayer = false
         player = createPlayer()
+        playerUrl = currentUrl
         playerWatch = PlayerWatch(player, "Player $logId")
     }
 
@@ -886,6 +931,8 @@ private class CameraConnection(
             lagChecksOver = 0
         }
         quietRetries = 0
+        otherTried = false
+        firstFailure = null
         status.reset(Phase.Live)
         lastFrames = renderedFrames()
         lastProgressAt = SystemClock.elapsedRealtime()
@@ -940,7 +987,25 @@ private class CameraConnection(
         } else {
             status.lost(System.currentTimeMillis() - (now - attemptStartedAt))
         }
-        status.lastError = reason
+        val routed = route()?.let { "$it: $reason" } ?: reason
+        // Tried at once on the other address; only when both have failed does it wait
+        if (fallbackUrl.isNotEmpty() && !otherTried) {
+            AppLog.i(TAG, "Player $logId no picture: $routed. Trying the other address at once")
+            otherTried = true
+            firstFailure = routed
+            status.lastError = routed
+            currentUrl = if (currentUrl == url) fallbackUrl else url
+            player.stop()
+            status.phase = Phase.RetryScheduled
+            status.nextRetryAt = now
+            handler.post(attempt)
+            return
+        }
+        status.lastError = listOfNotNull(firstFailure, routed).joinToString("\n")
+        // The next round starts from the address chosen
+        otherTried = false
+        firstFailure = null
+        currentUrl = url
         // Video came, but the audio it waits for didn't
         val audioCame = (player.audioDecoderCounters?.queuedInputBufferCount ?: 0) > 0
         val videoCame = (player.videoDecoderCounters?.queuedInputBufferCount ?: 0) > 0
@@ -955,7 +1020,7 @@ private class CameraConnection(
             unreachable -> (UNREACHABLE_RETRY_INTERVAL_MS - (now - attemptStartedAt)).coerceAtLeast(0)
             else -> RETRY_DELAY_MS
         }
-        AppLog.i(TAG, "Player $logId no picture: $reason. Retries so far: ${status.retries}, next in $delay ms")
+        AppLog.i(TAG, "Player $logId no picture: $routed. Retries so far: ${status.retries}, next in $delay ms")
         status.phase = Phase.RetryScheduled
         status.nextRetryAt = now + delay
         handler.postDelayed(attempt, delay)
