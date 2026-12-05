@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.PixelCopy
+import android.view.Surface
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -30,8 +31,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -103,6 +106,8 @@ import java.util.concurrent.Executors
 import javax.net.SocketFactory
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 // Logcat tag for connection events (losses, retries, recoveries); never logs the address
 private const val TAG = "CameraView"
@@ -211,6 +216,9 @@ private class ConnectionStatus(val cameraHost: String) {
     /** Seconds behind live while that's abnormal (see [LagMeter]), else null */
     var lag by mutableStateOf<Float?>(null)
 
+    /** The picture's shape as the stream sends it (width over height), 0 until known */
+    var videoAspect by mutableFloatStateOf(0f)
+
     val live get() = phase == Phase.Live
 
     /** Something went wrong, rather than only still connecting */
@@ -287,17 +295,20 @@ fun CameraView(
     rounded: Boolean = true,
     stretch: Boolean = false,
     gpu: Boolean = false,
+    // The stream's own shape, once known: width over height
+    onVideoAspect: (Float) -> Unit = {},
 ) {
     val context = LocalContext.current
     val status = remember(url) { ConnectionStatus(Uri.parse(url).host.orEmpty()) }
-    LaunchedEffect(status.live) { onLiveChange(status.live) }
     val snapshots = remember(url) { SnapshotStore(context.filesDir, url) }
 
     // A SurfaceView: decoded frames go straight to the TV's hardware video layer, the cheapest and
     // fastest path. A TextureView copies each frame through the GPU, into the app's window.
     val frame = remember { AspectRatioFrameLayout(context).apply { resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT } }
+    // Drawn by the GPU: the player decodes into a copier, which draws each frame's copy into the TextureView
+    val copied = remember(url) { if (gpu) CopiedVideo(Uri.parse(url).host.orEmpty()) else null }
     val video: View = remember {
-        (if (gpu) TextureView(context) else SurfaceView(context)).also {
+        (if (gpu) TextureView(context).apply { isOpaque = true } else SurfaceView(context)).also {
             // Centred: the frame itself is laid out over the whole space, only the picture takes the stream's shape
             frame.addView(it, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
             // The picture's layer only follows the view when the window draws again, and Compose may lay the view
@@ -312,42 +323,23 @@ fun CameraView(
     val shape = CameraShape
     val background = MaterialTheme.colorScheme.surface
 
-    LaunchedEffect(snapshots) { snapshots.load() }
-
-    var mayConnect by remember(url) { mutableStateOf(!waitForOtherPlayers && !minimizeStreams) }
-    val withAudio = useAudio && (fullScreenSound || fullScreen)
-    // Heard in full screen only
-    val audible = withAudio && fullScreen
-    val current = remember { mutableStateOf<CameraConnection?>(null) }
-    // Not while the TV goes to sleep: the launcher shows again for a moment when the screensaver ends for standby
-    val screenOn = ScreenState.interactive
-    if (mayConnect) {
-        if (screenOn) LifecycleStartEffect(url, useTcp, useAudio, withAudio, minimizeStreams) {
-            // Asked again just before this (MainActivity.onStart): the TV may have started going to sleep since
-            if (!ScreenState.interactive) return@LifecycleStartEffect onStopOrDispose { }
-            val snapshotInterval = if (compact) COMPACT_SNAPSHOT_INTERVAL_MS else SNAPSHOT_INTERVAL_MS
-            val connection = CameraConnection(
-                context, url, useTcp, useAudio, withAudio, audible, stretch, video, frame, status, snapshots, snapshotInterval, minimizeStreams,
-            )
-            current.value = connection
-            onStopOrDispose {
-                connection.release()
-                current.value = null
-            }
-        }
-        // Without restarting the stream
-        SideEffect {
-            current.value?.audible = audible
-            current.value?.stretch = stretch
-        }
-    } else {
-        LaunchedEffect(url) {
-            val label = "Player ${Integer.toHexString(url.hashCode()).takeLast(4)}"
-            awaitPlayersGone(label, releasedOnly = !waitForOtherPlayers) { status.waitingForDecoders = true }
-            status.waitingForDecoders = false
-            mayConnect = true
+    if (copied != null) {
+        // Declared before the player, so it goes after it has released
+        DisposableEffect(copied) {
+            val view = video as TextureView
+            view.surfaceTextureListener = copied
+            // Another camera's copier drew into it before: this one takes over the view as it is
+            view.surfaceTexture?.takeIf { view.isAvailable }?.let { copied.onSurfaceTextureAvailable(it, view.width, view.height) }
+            onDispose { copied.release() }
         }
     }
+    val withAudio = useAudio && (fullScreenSound || fullScreen)
+    CameraConnecting(
+        url, useTcp, if (copied != null) VideoTarget.ToSink(copied) else VideoTarget.InView(video), frame, status, snapshots, compact, minimizeStreams, useAudio, withAudio,
+        // Heard in full screen only
+        audible = withAudio && fullScreen,
+        stretch, waitForOtherPlayers, onLiveChange, onVideoAspect,
+    )
 
     // Here or full screen: the player draws into the same view, which moves between the two
     @Composable
@@ -412,6 +404,125 @@ fun CameraView(
     } else {
         Picture(modifier, rounded = rounded)
     }
+}
+
+/**
+ * A camera's player for as long as this is composed, drawing into [target]: connects, retries, and
+ * waits for other players first when asked to. [CameraView] shows it; the parallax screensaver gives
+ * its frames to its own renderer instead ([CameraStream]).
+ */
+@Composable
+private fun CameraConnecting(
+    url: String,
+    useTcp: Boolean,
+    target: VideoTarget,
+    frame: AspectRatioFrameLayout?,
+    status: ConnectionStatus,
+    snapshots: SnapshotStore,
+    compact: Boolean,
+    minimizeStreams: Boolean,
+    useAudio: Boolean,
+    withAudio: Boolean,
+    audible: Boolean,
+    stretch: Boolean,
+    waitForOtherPlayers: Boolean,
+    onLiveChange: (Boolean) -> Unit,
+    onVideoAspect: (Float) -> Unit,
+) {
+    val context = LocalContext.current
+    LaunchedEffect(status.live) { onLiveChange(status.live) }
+    LaunchedEffect(status.videoAspect) { if (status.videoAspect > 0f) onVideoAspect(status.videoAspect) }
+    LaunchedEffect(snapshots) { snapshots.load() }
+
+    var mayConnect by remember(url) { mutableStateOf(!waitForOtherPlayers && !minimizeStreams) }
+    val current = remember { mutableStateOf<CameraConnection?>(null) }
+    // Not while the TV goes to sleep: the launcher shows again for a moment when the screensaver ends for standby
+    val screenOn = ScreenState.interactive
+    if (mayConnect) {
+        if (screenOn) LifecycleStartEffect(url, useTcp, useAudio, withAudio, minimizeStreams) {
+            // Asked again just before this (MainActivity.onStart): the TV may have started going to sleep since
+            if (!ScreenState.interactive) return@LifecycleStartEffect onStopOrDispose { }
+            val snapshotInterval = if (compact) COMPACT_SNAPSHOT_INTERVAL_MS else SNAPSHOT_INTERVAL_MS
+            val connection = CameraConnection(
+                context, url, useTcp, useAudio, withAudio, audible, stretch, target, frame, status, snapshots, snapshotInterval, minimizeStreams,
+            )
+            current.value = connection
+            onStopOrDispose {
+                connection.release()
+                current.value = null
+            }
+        }
+        // Without restarting the stream
+        SideEffect {
+            current.value?.audible = audible
+            current.value?.stretch = stretch
+        }
+    } else {
+        LaunchedEffect(url) {
+            val label = "Player ${Integer.toHexString(url.hashCode()).takeLast(4)}"
+            awaitPlayersGone(label, releasedOnly = !waitForOtherPlayers) { status.waitingForDecoders = true }
+            status.waitingForDecoders = false
+            mayConnect = true
+        }
+    }
+
+}
+
+/**
+ * A camera's stream with no view of its own: its frames go to [sink], e.g. the parallax screensaver's
+ * renderer, which draws them itself. Muted, and its picture copies are taken from the sink.
+ */
+@Composable
+fun CameraStream(
+    url: String,
+    useTcp: Boolean,
+    sink: VideoSink,
+    minimizeStreams: Boolean,
+    useAudio: Boolean,
+    stretch: Boolean,
+    waitForOtherPlayers: Boolean,
+    onStatus: (CameraStreamStatus) -> Unit,
+    onVideoAspect: (Float) -> Unit,
+) {
+    val context = LocalContext.current
+    val status = remember(url) { ConnectionStatus(Uri.parse(url).host.orEmpty()) }
+    val snapshots = remember(url) { SnapshotStore(context.filesDir, url) }
+    val shown = CameraStreamStatus(
+        live = status.live,
+        failing = status.failing,
+        text = when {
+            status.live -> null
+            status.waitingForDecoders -> "Waiting for a decoder"
+            status.phase == Phase.WaitingForNetwork -> "Network down"
+            status.lostAt != null -> "Offline"
+            else -> "Connecting"
+        },
+    )
+    LaunchedEffect(shown) { onStatus(shown) }
+    CameraConnecting(
+        url, useTcp, VideoTarget.ToSink(sink), null, status, snapshots, compact = true, minimizeStreams, useAudio,
+        withAudio = false, audible = false, stretch, waitForOtherPlayers, onLiveChange = {}, onVideoAspect,
+    )
+}
+
+/** Where a [CameraStream] stands: [text] says what it's doing while not live */
+data class CameraStreamStatus(val live: Boolean, val failing: Boolean, val text: String?)
+
+/** Where a player's frames go when no view shows them: the parallax screensaver's own renderer */
+interface VideoSink {
+    val surface: Surface
+
+    /** The decoded picture's size in pixels, from the player, on the main thread */
+    fun setSourceSize(width: Int, height: Int)
+
+    /** A copy of the latest frame, [width] by [height], given to [onCopied] on [handler]'s thread; null if none came yet */
+    fun copy(width: Int, height: Int, handler: Handler, onCopied: (Bitmap?) -> Unit)
+}
+
+/** Where a player draws: a view of its own, or a [VideoSink] */
+sealed class VideoTarget {
+    class InView(val view: View) : VideoTarget()
+    class ToSink(val sink: VideoSink) : VideoTarget()
 }
 
 /** Debug info shown over every video, from the cog menu; set from the settings by whoever shows videos */
@@ -510,8 +621,9 @@ private class CameraConnection(
     audible: Boolean,
     stretch: Boolean,
     // A SurfaceView (the TV's video pipeline) or a TextureView (the GPU)
-    private val video: View,
-    private val frame: AspectRatioFrameLayout,
+    private val target: VideoTarget,
+    // Takes the stream's shape; none for a sink
+    private val frame: AspectRatioFrameLayout?,
     private val status: ConnectionStatus,
     private val snapshots: SnapshotStore,
     private val snapshotInterval: Long,
@@ -559,7 +671,10 @@ private class CameraConnection(
             applyAspect()
         }
 
-    private fun applyAspect() = frame.setAspectRatio(if (stretch) STRETCHED_ASPECT else videoAspect)
+    private fun applyAspect() {
+        frame?.setAspectRatio(if (stretch) STRETCHED_ASPECT else videoAspect)
+        snapshots.shownAspect = if (stretch) STRETCHED_ASPECT else videoAspect
+    }
 
     private var player = createPlayer()
 
@@ -580,9 +695,12 @@ private class CameraConnection(
                     .setDebugLoggingEnabled(context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
                     .createMediaSource(MediaItem.fromUri(url)),
             )
-            when (video) {
-                is TextureView -> setVideoTextureView(video)
-                is SurfaceView -> setVideoSurfaceView(video)
+            when (target) {
+                is VideoTarget.ToSink -> setVideoSurface(target.sink.surface)
+                is VideoTarget.InView -> when (val video = target.view) {
+                    is TextureView -> setVideoTextureView(video)
+                    is SurfaceView -> setVideoSurfaceView(video)
+                }
             }
             addListener(object : Player.Listener {
                 override fun onRenderedFirstFrame() = onLive()
@@ -599,6 +717,10 @@ private class CameraConnection(
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     if (videoSize.height > 0) {
                         videoAspect = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                        status.videoAspect = videoAspect
+                        snapshots.sourceWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt()
+                        snapshots.sourceHeight = videoSize.height
+                        (target as? VideoTarget.ToSink)?.sink?.setSourceSize(videoSize.width, videoSize.height)
                         applyAspect()
                     }
                 }
@@ -660,7 +782,11 @@ private class CameraConnection(
 
     init {
         openPlayers += 1
-        val pipeline = if (video is TextureView) "GPU" else "hardware pipeline"
+        val pipeline = when ((target as? VideoTarget.InView)?.view) {
+            null -> "GPU, from frame copies"
+            is TextureView -> "GPU"
+            else -> "hardware pipeline"
+        }
         AppLog.i(TAG, "Player $logId started over ${if (useTcp) "TCP" else "UDP"} on the $pipeline, open: $openPlayers")
         status.reset(Phase.Connecting)
         // Known before the stream's own shape is
@@ -808,7 +934,7 @@ private class CameraConnection(
         if (status.live) {
             val lostAt = System.currentTimeMillis() - stalledFor
             // Copied before stopping, while the last frame is still there
-            snapshots.capture(video, handler, takenAt = lostAt)
+            snapshots.capture(target, handler, takenAt = lostAt)
             snapshots.logCopies()
             status.lost(lostAt)
         } else {
@@ -843,7 +969,7 @@ private class CameraConnection(
         // Any good copy so far proves that copies work on this TV: a black one then really means black
         if (pictureSeen || latestSnapshots.isEmpty() || now - lastPictureCheckAt < BLACK_PICTURE_CHECK_INTERVAL_MS) return
         lastPictureCheckAt = now
-        snapshots.capture(video, handler, save = false) { black ->
+        snapshots.capture(target, handler, save = false) { black ->
             if (!black) {
                 pictureSeen = true
             } else if (status.live && !pictureSeen && SystemClock.elapsedRealtime() - liveAt > BLACK_PICTURE_TIMEOUT_MS) {
@@ -855,7 +981,7 @@ private class CameraConnection(
     private fun copyPicture(now: Long) {
         val settled = now - liveAt >= SETTLED_SNAPSHOT_DELAY_MS
         val save = !settledCopyDone || now - lastSavedAt >= SNAPSHOT_SAVE_INTERVAL_MS
-        snapshots.capture(video, handler, save = save)
+        snapshots.capture(target, handler, save = save)
         if (save) lastSavedAt = now
         if (settled) settledCopyDone = true
         nextSnapshotAt = if (settled) now + snapshotInterval else liveAt + SETTLED_SNAPSHOT_DELAY_MS
@@ -1083,6 +1209,13 @@ private class SnapshotStore(private val dir: File, private val url: String) {
 
     val snapshot get() = latestSnapshots[url]
 
+    /** The stream's picture size, square pixels, once known: a copy from a sink holds no more than it has */
+    var sourceWidth = 0
+    var sourceHeight = 0
+
+    // The picture's shape as shown, for copies from a sink, which has no view to take it from; 0 until known
+    var shownAspect = 0f
+
     private var saved: Snapshot? = null
 
     // Copies since the last logCopies()
@@ -1098,33 +1231,31 @@ private class SnapshotStore(private val dir: File, private val url: String) {
      * On the main thread.
      */
     fun capture(
-        video: View,
+        target: VideoTarget,
         handler: Handler,
         takenAt: Long = System.currentTimeMillis(),
         save: Boolean = true,
         onCopied: (black: Boolean) -> Unit = {},
     ) {
+        if (target is VideoTarget.ToSink) {
+            if (sourceWidth == 0 || sourceHeight == 0) return
+            val aspect = if (shownAspect > 0f) shownAspect else sourceWidth.toFloat() / sourceHeight
+            val needed = maxOf(sourceWidth, ceil(sourceHeight * aspect).toInt())
+            val width = minOf(SNAPSHOT_WIDTH, needed)
+            target.sink.copy(width, (width / aspect).toInt().coerceAtLeast(1), handler) { bitmap -> keep(bitmap, takenAt, save, onCopied) }
+            return
+        }
+        val video = (target as VideoTarget.InView).view
         if (video.width == 0) return
         if (video is SurfaceView && !video.holder.surface.isValid) return
         if (video is TextureView && !video.isAvailable) return
         val bitmap = Bitmap.createBitmap(SNAPSHOT_WIDTH, SNAPSHOT_WIDTH * video.height / video.width, Bitmap.Config.ARGB_8888)
         val onResult = PixelCopy.OnPixelCopyFinishedListener { result ->
-            // A copy can come back black, e.g. while something covers the video; the previous picture is kept
-            when {
-                result != PixelCopy.SUCCESS -> {
-                    failed++
-                    lastFailure = result
-                }
-                bitmap.isBlack() -> {
-                    black++
-                    onCopied(true)
-                }
-                else -> {
-                    copied++
-                    latestSnapshots[url] = Snapshot(bitmap, takenAt)
-                    if (save) save()
-                    onCopied(false)
-                }
+            if (result != PixelCopy.SUCCESS) {
+                failed++
+                lastFailure = result
+            } else {
+                keep(bitmap, takenAt, save, onCopied)
             }
         }
         // Already a GPU picture: copied on the main thread, as TextureView requires
@@ -1140,6 +1271,26 @@ private class SnapshotStore(private val dir: File, private val url: String) {
             } catch (e: IllegalArgumentException) {
                 // The surface went away just before the copy
                 handler.post { onResult.onPixelCopyFinished(PixelCopy.ERROR_SOURCE_NO_DATA) }
+            }
+        }
+    }
+
+    // A copy can come back black, e.g. while something covers the video; the previous picture is kept
+    private fun keep(bitmap: Bitmap?, takenAt: Long, save: Boolean, onCopied: (black: Boolean) -> Unit) {
+        when {
+            bitmap == null -> {
+                failed++
+                lastFailure = PixelCopy.ERROR_SOURCE_NO_DATA
+            }
+            bitmap.isBlack() -> {
+                black++
+                onCopied(true)
+            }
+            else -> {
+                copied++
+                latestSnapshots[url] = Snapshot(bitmap, takenAt)
+                if (save) save()
+                onCopied(false)
             }
         }
     }

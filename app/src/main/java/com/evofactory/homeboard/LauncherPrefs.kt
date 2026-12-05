@@ -255,6 +255,11 @@ class LauncherPrefs(context: Context) {
     var screensaverSeconds: Int
         get() = prefs.getInt("screensaver_seconds", SCREENSAVER_SECONDS_DEFAULT).takeIf { it in SCREENSAVER_SECONDS } ?: SCREENSAVER_SECONDS_DEFAULT
         set(value) = prefs.edit { putInt("screensaver_seconds", value) }
+    /** Which screensaver shows: the cameras one after the other, or floating up together */
+    var screensaverStyle: ScreensaverStyle
+        get() = ScreensaverStyle.entries.firstOrNull { it.key == prefs.getString("screensaver_style", null) } ?: ScreensaverStyle.Rotation
+        set(value) = prefs.edit { putString("screensaver_style", value.key) }
+
 
     /** Ids of the cameras the screensaver leaves out; new cameras show */
     var screensaverHiddenCameras: List<String>

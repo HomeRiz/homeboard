@@ -105,6 +105,14 @@
                 android:resource="@xml/home_override_service" />
         </service>
 
+        <!-- The screensaver shown on demand, from the Cameras dialog's Test button -->
+        <activity
+            android:name=".ScreensaverTestActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
         <!-- The screensaver: the cameras one after the other, once chosen in the TV's screensaver settings -->
         <service
             android:name=".CameraScreensaver"

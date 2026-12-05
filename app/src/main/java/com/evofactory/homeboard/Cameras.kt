@@ -1,5 +1,6 @@
 package com.evofactory.homeboard
 
+import android.content.Intent
 import android.media.MediaCodecList
 import android.net.Uri
 import android.os.SystemClock
@@ -460,7 +461,7 @@ internal class LiveSlots(private val max: Int) {
  * How many videos can play at once. Hardware decoders are few, as few as 2 on some TVs, and each
  * player past that takes the decoder from another, so none plays.
  */
-private fun maxLiveVideos(): Int = listOfNotNull(maxDecoders(MimeTypes.VIDEO_H265), maxDecoders(MimeTypes.VIDEO_H264)).minOrNull() ?: 1
+internal fun maxLiveVideos(): Int = listOfNotNull(maxDecoders(MimeTypes.VIDEO_H265), maxDecoders(MimeTypes.VIDEO_H264)).minOrNull() ?: 1
 
 /** How many videos of this type the TV says it can decode at once, on the decoder players pick first; null if it has none */
 private fun maxDecoders(type: String): Int? =
@@ -561,6 +562,7 @@ fun CamerasDialog(
     val advancedOption = remember { FocusRequester() }
     val context = LocalContext.current
     val prefs = remember { LauncherPrefs(context) }
+    var screensaverStyle by remember { mutableStateOf(prefs.screensaverStyle) }
     var screensaverSeconds by remember { mutableIntStateOf(prefs.screensaverSeconds) }
     var screensaverShowProgress by remember { mutableStateOf(prefs.screensaverShowProgress) }
     var screensaverHidden by remember { mutableStateOf(prefs.screensaverHiddenCameras) }
@@ -583,7 +585,9 @@ fun CamerasDialog(
     // The camera last selected: the top row comes back to it
     fun currentItem() = when (tab) {
         CamerasTab.List -> rows.currentOrNull(cameras.map { it.id })
-        CamerasTab.Screensaver -> advancedItems.current(listOf("shorter", "longer") + cameras.map { "screensaver:${it.id}" } + listOf("progress", "delay-", "delay+"))
+        CamerasTab.Screensaver -> advancedItems.current(
+            ScreensaverStyle.entries.map { "style:${it.key}" } +
+                listOf("shorter", "longer").takeIf { screensaverStyle == ScreensaverStyle.Rotation }.orEmpty() + cameras.map { "screensaver:${it.id}" } + listOf("progress", "delay-", "delay+"))
         CamerasTab.Advanced -> advancedItems.current(listOf("substreams", "minimize", "hardware-", "hardware+"))
     }
 
@@ -634,6 +638,8 @@ fun CamerasDialog(
         buttons = listOfNotNull(
             DialogButton("Add camera", primary = true, focus = addButton) { editing = Camera(name = "", url = "") }.takeIf { tab == CamerasTab.List },
             // Without a screensaver screen to open, the TV's main settings open
+            DialogButton("Test") { context.startActivity(Intent(context, ScreensaverTestActivity::class.java)) }
+                .takeIf { tab == CamerasTab.Screensaver },
             DialogButton(if (hasScreensaverSettings) "TV screensaver settings" else "TV settings", onClick = context::openScreensaverSettings)
                 .takeIf { tab == CamerasTab.Screensaver },
         ),
@@ -657,7 +663,21 @@ fun CamerasDialog(
         }
         if (tab == CamerasTab.Screensaver) {
             val firstScreensaverCamera = cameras.firstOrNull()?.let { advancedItems.requester("screensaver:${it.id}") }
+            // Below the style: the time on each camera for Camera Rotation, otherwise the first camera
+            val belowStyle = if (screensaverStyle == ScreensaverStyle.Rotation) advancedItems.requester("shorter") else firstScreensaverCamera
+            val chosenStyle = advancedItems.requester("style:${screensaverStyle.key}")
             ScreensaverSettings(
+                style = screensaverStyle,
+                onStyleChange = {
+                    screensaverStyle = it
+                    prefs.screensaverStyle = it
+                },
+                styleModifier = { style ->
+                    val first = style == ScreensaverStyle.entries.first()
+                    advancedItems.row("style:${style.key}").focusProperties { belowStyle?.let { down = it } }
+                        .ringToTop(left = first, right = style == ScreensaverStyle.entries.last())
+                },
+                minimizeStreams = minimizeStreams,
                 seconds = screensaverSeconds,
                 onSecondsChange = {
                     screensaverSeconds = it
@@ -669,8 +689,14 @@ fun CamerasDialog(
                     prefs.screensaverShowProgress = it
                 },
                 // Down from the time goes to the first camera, on the left, not straight down past them
-                firstModifier = advancedItems.row("shorter").ringToTop(right = false).focusProperties { firstScreensaverCamera?.let { down = it } },
-                lastModifier = advancedItems.row("longer").ringToTop(left = false).focusProperties { firstScreensaverCamera?.let { down = it } },
+                firstModifier = advancedItems.row("shorter").ringToTop(right = false).focusProperties {
+                    firstScreensaverCamera?.let { down = it }
+                    up = chosenStyle
+                },
+                lastModifier = advancedItems.row("longer").ringToTop(left = false).focusProperties {
+                    firstScreensaverCamera?.let { down = it }
+                    up = chosenStyle
+                },
                 progressModifier = advancedItems.row("progress").ringToTop(),
                 cameras = cameras,
                 hiddenCameras = screensaverHidden,

@@ -947,6 +947,22 @@ class MainActivity : ComponentActivity() {
         running = false
     }
 
+    // The remote's Exit shows the screensaver at once; buttons not known here are logged, to find what a remote sends
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val code = event.keyCode
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && code !in KnownKeys) {
+            AppLog.i("Keys", "Button ${android.view.KeyEvent.keyCodeToString(code)} (key code $code, scan code ${event.scanCode}) from ${event.device?.name ?: "an unknown device"}")
+        }
+        if (code in ExitKeys) {
+            if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled) {
+                AppLog.i("Keys", "Exit: showing the screensaver")
+                startActivity(android.content.Intent(this, ScreensaverTestActivity::class.java).putExtra(ScreensaverTestActivity.FROM_EXIT, true))
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onStart() {
         // Before the cameras start, which happens just after this: the TV may be on its way to standby
         ScreenState.refresh(this)
@@ -975,4 +991,22 @@ class MainActivity : ComponentActivity() {
         var leftFrontAt = 0L
             private set
     }
+}
+
+// The remote's Exit button, as remotes send it
+private val ExitKeys = setOf(android.view.KeyEvent.KEYCODE_ESCAPE)
+
+// Buttons HomeBoard knows already, not logged
+private val KnownKeys = buildSet {
+    addAll(
+        listOf(
+            android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER,
+            android.view.KeyEvent.KEYCODE_BACK, android.view.KeyEvent.KEYCODE_PROG_RED, android.view.KeyEvent.KEYCODE_PROG_GREEN,
+            android.view.KeyEvent.KEYCODE_PROG_YELLOW, android.view.KeyEvent.KEYCODE_PROG_BLUE, android.view.KeyEvent.KEYCODE_CHANNEL_UP,
+            android.view.KeyEvent.KEYCODE_CHANNEL_DOWN, android.view.KeyEvent.KEYCODE_PERIOD, android.view.KeyEvent.KEYCODE_VOLUME_UP,
+            android.view.KeyEvent.KEYCODE_VOLUME_DOWN, android.view.KeyEvent.KEYCODE_VOLUME_MUTE, android.view.KeyEvent.KEYCODE_ESCAPE,
+        ),
+    )
+    addAll(android.view.KeyEvent.KEYCODE_0..android.view.KeyEvent.KEYCODE_9)
 }

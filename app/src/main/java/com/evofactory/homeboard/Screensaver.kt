@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.service.dreams.DreamService
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -90,29 +91,42 @@ class CameraScreensaver : DreamService(), LifecycleOwner, SavedStateRegistryOwne
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        isInteractive = false
         isFullscreen = true
         isScreenBright = true
         val prefs = LauncherPrefs(this)
-        val hidden = prefs.screensaverHiddenCameras.toSet()
-        val cameras = prefs.cameras.filter { it.id !in hidden }
-        val seconds = prefs.screensaverSeconds
-        val minimizeStreams = prefs.minimizeVideoStreams
-        val showProgress = prefs.screensaverShowProgress
+        val config = ScreensaverConfig.read(prefs)
+        style = config.style
+        // The parallax takes OK, for a vortex spin; every other button still ends it (dispatchKeyEvent)
+        isInteractive = config.style == ScreensaverStyle.Parallax
         // The launcher may not have run in this process yet
         DebugOverlay.shown = prefs.showDebugInfo
-        AppLog.i(TAG, "Showing ${cameras.size} cameras, $seconds s each")
+        AppLog.i(TAG, "${config.style.label}: ${config.cameras.size} cameras" + if (config.style == ScreensaverStyle.Rotation) ", ${config.seconds} s each" else "")
         setContentView(
             ComposeView(this).apply {
                 setViewTreeLifecycleOwner(this@CameraScreensaver)
                 setViewTreeSavedStateRegistryOwner(this@CameraScreensaver)
                 setContent {
-                    MaterialTheme(colorScheme = AppColorScheme) {
-                        CameraRotation(cameras, seconds, minimizeStreams, showProgress)
-                    }
+                    MaterialTheme(colorScheme = AppColorScheme) { ScreensaverContent(config) }
                 }
             },
         )
+    }
+
+    private var style = ScreensaverStyle.Rotation
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!isInteractive) return super.dispatchKeyEvent(event)
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE -> return super.dispatchKeyEvent(event)
+        }
+        if (style == ScreensaverStyle.Parallax && event.keyCode.isOk()) {
+            if (event.action == KeyEvent.ACTION_UP) ParallaxSpin.request()
+        } else if (event.action == KeyEvent.ACTION_DOWN) {
+            // As a screensaver that isn't interactive does on any button
+            AppLog.i(TAG, "Ended by a button")
+            finish()
+        }
+        return true
     }
 
     override fun onDreamingStarted() {
@@ -141,17 +155,50 @@ class CameraScreensaver : DreamService(), LifecycleOwner, SavedStateRegistryOwne
     }
 }
 
+/** What the screensaver shows, read from the settings as it starts */
+class ScreensaverConfig(
+    val style: ScreensaverStyle,
+    // Those not left out, in the camera list's order
+    val cameras: List<Camera>,
+    val seconds: Int,
+    val minimizeStreams: Boolean,
+    val showProgress: Boolean,
+) {
+    companion object {
+        fun read(prefs: LauncherPrefs): ScreensaverConfig {
+            val hidden = prefs.screensaverHiddenCameras.toSet()
+            return ScreensaverConfig(
+                prefs.screensaverStyle,
+                prefs.cameras.filter { it.id !in hidden },
+                prefs.screensaverSeconds,
+                prefs.minimizeVideoStreams,
+                prefs.screensaverShowProgress,
+            )
+        }
+    }
+}
+
+/** The screensaver in the chosen style, for the TV's screensaver and its test */
+@Composable
+fun ScreensaverContent(config: ScreensaverConfig) = when (config.style) {
+    ScreensaverStyle.Rotation -> CameraRotation(config.cameras, config.seconds, config.minimizeStreams, config.showProgress)
+    ScreensaverStyle.Parallax -> CameraParallax(config.cameras, config.minimizeStreams, config.showProgress)
+}
+
+/** None set up, or all turned off for the screensaver */
+@Composable
+fun NoScreensaverCameras(modifier: Modifier = Modifier) = Text(
+    "No cameras to show: add them or turn them on in HomeBoard's Cameras settings",
+    style = MaterialTheme.typography.titleLarge,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier = modifier,
+)
+
 @Composable
 private fun CameraRotation(cameras: List<Camera>, seconds: Int, minimizeStreams: Boolean, showProgress: Boolean) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (cameras.isEmpty()) {
-            Text(
-                // None set up, or all turned off for the screensaver
-                "No cameras to show: add them or turn them on in HomeBoard's Cameras settings",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.Center),
-            )
+            NoScreensaverCameras(Modifier.align(Alignment.Center))
             return@Box
         }
         var index by remember { mutableIntStateOf(0) }
@@ -306,13 +353,18 @@ fun Context.openScreensaverSettings() {
 }
 
 /**
- * The Cameras dialog's Screensaver tab: how long each camera shows, then whether HomeBoard is the
+ * The Cameras dialog's Screensaver tab: its style, how long each camera shows, then whether HomeBoard is the
  * TV's screensaver. Choosing it is up to Android's settings, opened from the dialog's top row. Last,
  * how long the TV waits without input before it starts, which HomeBoard can change once the TV allows it.
  */
 @OptIn(ExperimentalTvMaterial3Api::class) // FilterChip
 @Composable
 fun ScreensaverSettings(
+    style: ScreensaverStyle,
+    onStyleChange: (ScreensaverStyle) -> Unit,
+    // For each style's button
+    styleModifier: (ScreensaverStyle) -> Modifier,
+    minimizeStreams: Boolean,
     seconds: Int,
     onSecondsChange: (Int) -> Unit,
     showProgress: Boolean,
@@ -342,16 +394,38 @@ fun ScreensaverSettings(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Time on each camera", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.weight(1f))
-        OutlinedButton(onClick = { onSecondsChange(SCREENSAVER_SECONDS[(step - 1).coerceAtLeast(0)]) }, modifier = firstModifier) { Text("−") }
-        Text(formatSeconds(seconds), style = MaterialTheme.typography.titleMedium)
-        OutlinedButton(onClick = { onSecondsChange(SCREENSAVER_SECONDS[(step + 1).coerceAtMost(SCREENSAVER_SECONDS.lastIndex)]) }, modifier = lastModifier) {
-            Text("+")
+        Text("Style", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        ScreensaverStyle.entries.forEach {
+            OutlinedButton(onClick = { onStyleChange(it) }, modifier = styleModifier(it)) {
+                Text(if (it == style) "✓ ${it.label}" else it.label)
+            }
         }
     }
+    if (style == ScreensaverStyle.Rotation) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 12.dp, end = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Time on each camera", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.weight(1f))
+            OutlinedButton(onClick = { onSecondsChange(SCREENSAVER_SECONDS[(step - 1).coerceAtLeast(0)]) }, modifier = firstModifier) { Text("−") }
+            Text(formatSeconds(seconds), style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { onSecondsChange(SCREENSAVER_SECONDS[(step + 1).coerceAtMost(SCREENSAVER_SECONDS.lastIndex)]) }, modifier = lastModifier) {
+                Text("+")
+            }
+        }
+    }
+    val decoders = remember { maxLiveVideos() }
     Text(
-        "Counted from each camera's first picture. The cameras below show in the list's order, without sound.",
+        when (style) {
+            ScreensaverStyle.Rotation -> "Counted from each camera's first picture. The cameras below show in the list's order, without sound."
+            // How many play isn't visible from the settings: it depends on the TV and on the Advanced tab
+            ScreensaverStyle.Parallax -> "Substreams play live, " + (
+                if (minimizeStreams) "one at a time, since video streams are minimized (Advanced tab)."
+                else "up to $decoders at once, as many as this TV can decode."
+                ) + " The others, and cameras without a substream, show their last picture."
+        },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 12.dp, top = 4.dp, end = 12.dp),
